@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Add `ValkeyLock` backend (`sherlock[valkey]`, `valkey>=6.0`).
 - Add `LockBackendException` and `LockNotOwnedException` subclasses of `LockException` to distinguish indeterminate backend/transport failures from ownership errors ([#99](https://github.com/py-sherlock/sherlock/issues/99)).
+- Use Memcached `gets` + `cas` for atomic `MCLock.renew()` when CAS behavior is enabled (default client) ([#101](https://github.com/py-sherlock/sherlock/issues/101)).
 - Support `redis>=5.0`, `kubernetes>=28.0`, `filelock>=3.12`, and `pylibmc>=1.8.0` ([#75](https://github.com/py-sherlock/sherlock/issues/75)).
 - Full PEP 484/561 type annotations and `py.typed` marker; `ty` type checking in CI.
 - Expose `sherlock.__version__` and `sherlock.BaseLock` at the package top level.

@@ -102,7 +102,7 @@ def _discover_builtin_backends() -> list[BackendSpec]:
                 "client_class": pylibmc.Client,
                 "lock_class": "MCLock",
                 "default_args": (["localhost"],),
-                "default_kwargs": {"binary": True},
+                "default_kwargs": {"binary": True, "behaviors": {"cas": True}},
             }
         )
     except ImportError:

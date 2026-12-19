@@ -40,15 +40,15 @@ with ValkeyLock("my_lock", client=client, namespace="app", expire=30):
 
 - **Extra:** `sherlock[memcached]` (`pylibmc>=1.8.0`)
 - **Backend constant:** `sherlock.backends.MEMCACHED`
-- **Default client:** `pylibmc.Client(["localhost"], binary=True)`
+- **Default client:** `pylibmc.Client(["localhost"], binary=True, behaviors={"cas": True})`
 
-`MCLock` uses Memcached's atomic `add` for acquisition, owner-verified `delete` for release, and `set` for renewal. Pre-built `pylibmc` wheels bundle `libmemcached` on Linux and macOS (Python 3.11+); pass `host:port` strings in the server list for custom ports.
+`MCLock` uses Memcached's atomic `add` for acquisition, atomic `gets` + `cas` for renewal (when `behaviors={"cas": True}` is enabled on the client, falling back to `get` + `set` otherwise), and owner-verified `delete` for release. Pre-built `pylibmc` wheels bundle `libmemcached` on Linux and macOS (Python 3.11+); pass `host:port` strings in the server list for custom ports.
 
 ```python
 import pylibmc
 from sherlock import MCLock
 
-client = pylibmc.Client(["localhost:11211"], binary=True)
+client = pylibmc.Client(["localhost:11211"], binary=True, behaviors={"cas": True})
 with MCLock("my_lock", client=client, expire=30):
     ...
 ```

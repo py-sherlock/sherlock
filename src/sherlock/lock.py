@@ -414,7 +414,9 @@ class MCLock(BaseLock):
         super().__init__(lock_name, **kwargs)
 
         if self.client is None:
-            self.client = pylibmc.Client(["localhost"], binary=True)
+            self.client = pylibmc.Client(
+                ["localhost"], binary=True, behaviors={"cas": True}
+            )
 
         self._owner: str | None = None
         self._backend_errors: tuple[type[BaseException], ...] = (pylibmc.Error,)
@@ -475,9 +477,33 @@ class MCLock(BaseLock):
                 "Lock could not be released as it has not been acquired."
             )
 
+    def _cas_enabled(self) -> bool:
+        behaviors = getattr(self.client, "behaviors", None)
+        return bool(isinstance(behaviors, dict) and behaviors.get("cas"))
+
     def _renew(self) -> bool:
         if self._owner is None:
             raise LockNotOwnedException("Lock was not set by this process.")
+
+        if self._cas_enabled():
+            try:
+                resp, cas = self.client.gets(self._key_name)
+            except self._backend_errors as exc:
+                raise LockBackendException(
+                    "Backend error while renewing lock."
+                ) from exc
+
+            if resp is not None and cas is not None and resp == self._owner:
+                expire = int(self.expire) if self.expire is not None else 0
+                try:
+                    return bool(
+                        self.client.cas(self._key_name, self._owner, cas, time=expire)
+                    )
+                except self._backend_errors as exc:
+                    raise LockBackendException(
+                        "Backend error while renewing lock."
+                    ) from exc
+            return False
 
         try:
             resp = self.client.get(self._key_name)
