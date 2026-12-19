@@ -128,3 +128,24 @@ jobs:
         with:
           files: coverage.xml
           fail_ci_if_error: false
+
+  ci:
+    name: CI
+    if: always()
+    needs: [lint, unit-tests, integration-tests]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check CI job outcomes
+        env:
+          LINT_RESULT: ${{ needs.lint.result }}
+          UNIT_RESULT: ${{ needs.unit-tests.result }}
+          INTEGRATION_RESULT: ${{ needs.integration-tests.result }}
+        run: |
+          if [[ "$LINT_RESULT" != "success" || "$UNIT_RESULT" != "success" || "$INTEGRATION_RESULT" != "success" ]]; then
+            echo "One or more CI jobs did not succeed:"
+            echo "  lint: $LINT_RESULT"
+            echo "  unit-tests: $UNIT_RESULT"
+            echo "  integration-tests: $INTEGRATION_RESULT"
+            exit 1
+          fi
