@@ -271,6 +271,8 @@ class _Configuration:
                 formatted = backend_names[0] if backend_names else "(none)"
             raise ValueError(f"Invalid backend. Valid backends are: {formatted}.")
 
+        if self._backend != val:
+            self._client = None
         self._backend = val
 
     @property
@@ -311,20 +313,49 @@ class _Configuration:
                     "valid_client_classes", backend["client_class"]
                 )
                 if isinstance(val, valid_classes):
-                    self._client = val
                     self.backend = backend
+                    self._client = val
                     break
             if self._client is None:
                 raise ValueError("The provided object is not a valid client object.")
 
     def update(self, **kwargs: Any) -> None:
         """Update global configuration options."""
-        for key, val in kwargs.items():
+        for key in kwargs:
             if key not in self._CONFIGURABLE_KEYS:
                 raise AttributeError(
                     f"Invalid configuration. No such configuration as {key}."
                 )
-            setattr(self, key, val)
+
+        # Apply `backend` before `client` so switching both together validates
+        # the new client against the new backend, and roll back on any failure.
+        ordered_keys = sorted(
+            kwargs,
+            key=lambda k: 0 if k == "backend" else (1 if k == "client" else 2),
+        )
+        previous = (
+            self._backend,
+            self._client,
+            self.namespace,
+            self._expire,
+            self.timeout,
+            self.retry_interval,
+            self.fencing,
+        )
+        try:
+            for key in ordered_keys:
+                setattr(self, key, kwargs[key])
+        except Exception:
+            (
+                self._backend,
+                self._client,
+                self.namespace,
+                self._expire,
+                self.timeout,
+                self.retry_interval,
+                self.fencing,
+            ) = previous
+            raise
 
 
 def configure(**kwargs: Any) -> None:
