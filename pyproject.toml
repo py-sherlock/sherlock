@@ -59,11 +59,8 @@ dev = [
 
 [tool.uv]
 
-[tool.hatch.build.targets.sdist]
-include = ["sherlock"]
-
 [tool.hatch.build.targets.wheel]
-include = ["sherlock"]
+packages = ["src/sherlock"]
 
 [build-system]
 requires = ["hatchling"]
@@ -71,4 +68,4 @@ build-backend = "hatchling.build"
 
 [tool.isort]
 profile = "black"
-src_paths = ["sherlock", "tests"]
+src_paths = ["src", "tests"]
