@@ -549,7 +549,8 @@ class TestKubernetesLockIntegration:
         time.sleep(2)
         assert lock2.acquire() is True
         lock2.release()
-        assert lock1.release() is None
+        with pytest.raises(sherlock.LockNotOwnedException):
+            lock1.release()
 
     def test_renew(self, k8s_client: kubernetes.client.CoordinationV1Api) -> None:
         lock = sherlock.KubernetesLock("test-lock", "default", expire=3600)
@@ -602,7 +603,8 @@ class TestKubernetesLockIntegration:
         assert lock_b.acquire() is True
 
         assert lock_a.renew() is False
-        lock_a.release()
+        with pytest.raises(sherlock.LockNotOwnedException):
+            lock_a.release()
 
         assert lock_b.locked() is True
         assert lock_b.renew() is True

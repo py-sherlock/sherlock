@@ -323,6 +323,7 @@ class _RedisProtocolLock(BaseLock):
             raise LockBackendException("Backend error while releasing lock.") from exc
 
         if released != 1:
+            self._owner = None
             raise LockNotOwnedException(
                 "Lock could not be released because it was "
                 "not acquired by this instance."
@@ -452,18 +453,24 @@ class MCLock(BaseLock):
         if resp is not None:
             if resp == self._owner:
                 try:
-                    self.client.delete(self._key_name)
+                    deleted = self.client.delete(self._key_name)
                 except self._backend_errors as exc:
                     raise LockBackendException(
                         "Backend error while releasing lock."
                     ) from exc
                 self._owner = None
+                if not deleted:
+                    raise LockNotOwnedException(
+                        "Lock could not be released as it no longer exists."
+                    )
             else:
+                self._owner = None
                 raise LockNotOwnedException(
                     "Lock could not be released because it "
                     "was not acquired by this instance."
                 )
         else:
+            self._owner = None
             raise LockNotOwnedException(
                 "Lock could not be released as it has not been acquired."
             )
@@ -665,7 +672,14 @@ class KubernetesLock(BaseLock):
             )
         except kubernetes.client.exceptions.ApiException as exc:
             if self._is_not_found(exc):
-                return None
+                raise LockNotOwnedException(
+                    "Lock could not be released as it no longer exists."
+                ) from exc
+            if self._is_conflict(exc):
+                raise LockNotOwnedException(
+                    "Lock could not be released because it was "
+                    "not acquired by this instance."
+                ) from exc
             raise LockBackendException("Failed to release Lock.") from exc
         except self._backend_errors as exc:
             raise LockBackendException("Failed to release Lock.") from exc
@@ -712,13 +726,27 @@ class KubernetesLock(BaseLock):
             raise LockNotOwnedException("Lock was not set by this process.")
 
         lease = self._get_lease()
-        if (
-            lease is not None
-            and lease.spec is not None
-            and self._owner == lease.spec.holder_identity
-        ):
+        if lease is None:
+            self._owner = None
+            raise LockNotOwnedException(
+                "Lock could not be released as it no longer exists."
+            )
+        if lease.spec is None or self._owner != lease.spec.holder_identity:
+            self._owner = None
+            raise LockNotOwnedException(
+                "Lock could not be released because it was "
+                "not acquired by this instance."
+            )
+
+        expired = self._has_expired(lease, self._now())
+        try:
             self._delete_lease(lease)
+        except LockNotOwnedException:
+            self._owner = None
+            raise
         self._owner = None
+        if expired:
+            raise LockNotOwnedException("Lock could not be released as it has expired.")
 
     def _renew(self) -> bool:
         if self._owner is None:
@@ -867,13 +895,25 @@ class FileLock(BaseLock):
 
         try:
             with self._lock_file:
-                if self._data_file.exists():
-                    data = json.loads(self._data_file.read_text())
-                    if self._owner == data["owner"]:
-                        self._data_file.unlink()
+                if not self._data_file.exists():
+                    self._owner = None
+                    raise LockNotOwnedException(
+                        "Lock could not be released as it no longer exists."
+                    )
+                data = json.loads(self._data_file.read_text())
+                if self._owner != data["owner"]:
+                    self._owner = None
+                    raise LockNotOwnedException(
+                        "Lock could not be released because it was "
+                        "not acquired by this instance."
+                    )
+                expired = self._has_expired(data, self._now())
+                self._data_file.unlink()
         except (OSError, filelock.Timeout, json.JSONDecodeError) as exc:
             raise LockBackendException("Backend error while releasing lock.") from exc
         self._owner = None
+        if expired:
+            raise LockNotOwnedException("Lock could not be released as it has expired.")
 
     def _renew(self) -> bool:
         if self._owner is None:

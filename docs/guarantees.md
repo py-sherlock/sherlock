@@ -46,9 +46,9 @@ Sherlock's common API (`BaseLock` and all built-in backends) distinguishes betwe
 | `renew()` | Returns `False` | **Renewal failed.** The backend did not extend the lease (for example, the lock expired, was replaced by a successor, or failed an optimistic-concurrency conflict check). | **Stop relying on the lock immediately.** Abort or avoid further protected work. |
 | `renew()` | Raises `LockNotOwnedException` | **Programming error.** Called before `acquire()` succeeded or after `release()`. | Fix caller lifecycle. |
 | `renew()` | Raises `LockBackendException` | **Indeterminate outcome.** Renewal may or may not have been applied by the backend (underlying error chained as `__cause__`). | **Stop relying on the lock.** Assume ownership may expire; abort or guard downstream writes. |
-| `release()` | Returns `None` | **Released (or already absent/replaced on Kubernetes / FileLock when detected on read).** `self._owner` is cleared. | Lock is no longer held by this instance. |
-| `release()` | Raises `LockNotOwnedException` | **Not held by this instance** (never acquired, already released, or expired/replaced on Redis, Valkey, or Memcached). | Log/investigate if unexpected; do not assume the lock was still yours before `release()`. |
-| `release()` | Raises `LockBackendException` | **Indeterminate outcome** (backend/transport/API/filesystem error, or Kubernetes `delete` precondition `Conflict` / API failure). | Allow `expire` to clear the lock automatically (ensure `expire` is not `None`). |
+| `release()` | Returns `None` | **Confirmed release.** This instance owned the lock and removed it; `self._owner` is cleared. | Lock is no longer held by this instance. |
+| `release()` | Raises `LockNotOwnedException` | **Not held by this instance** (never acquired, already released, expired/deleted, or replaced by a successor across all backends). `self._owner` is cleared. | Log/investigate if unexpected; do not assume the lock was still yours before `release()`. |
+| `release()` | Raises `LockBackendException` | **Indeterminate outcome** (backend/transport/API/filesystem error). | Allow `expire` to clear the lock automatically (ensure `expire` is not `None`). |
 
 !!! note "Timeouts and exception hierarchy"
     - `timeout` in `sherlock.configure()` / `Lock(..., timeout=...)` bounds how long Sherlock keeps *retrying* failed non-blocking acquire attempts; it does **not** interrupt a hung backend socket call. Always configure client-level socket/request timeouts (e.g. `socket_timeout` on `redis.Redis` / `valkey.Valkey`, `_request_timeout` on Kubernetes, etc.).
@@ -91,11 +91,11 @@ No distributed lock is stronger than the datastore and topology backing it. Topo
 **Expected Sherlock behavior:**
 
 - `lock_a.renew()` returns **`False`** (renewal failed). Worker A must stop relying on the lock.
-- `lock_a.release()` **does not remove Worker B's lock**:
-  - On `RedisLock` and `ValkeyLock`, the atomic Lua script sees a mismatched owner and raises `LockException`.
-  - On `KubernetesLock`, if `read_namespaced_lease` already sees Worker B, `release()` leaves Worker B's lease untouched and returns `None`; if Worker B takes over *between* `read_namespaced_lease` and `delete_namespaced_lease`, Kubernetes rejects the stale `resource_version` precondition with `Conflict` and Sherlock raises `LockException` while leaving Worker B's lease intact.
-  - On `FileLock`, the owner check inside the OS `.lock` mutex sees Worker B's owner ID and leaves Worker B's metadata intact.
-  - On `MCLock`, if `get()` sees Worker B's owner ID, `release()` raises `LockException` (note: `MCLock`'s check-then-delete is not atomic if Worker A pauses *between* `get()` and `delete()`).
+- `lock_a.release()` **does not remove Worker B's lock** and raises **`LockNotOwnedException`** consistently across all five backends:
+  - On `RedisLock` and `ValkeyLock`, the atomic Lua script sees a mismatched owner and raises `LockNotOwnedException`.
+  - On `KubernetesLock`, whether `read_namespaced_lease` sees Worker B or Worker B takes over *between* `read_namespaced_lease` and `delete_namespaced_lease` (causing Kubernetes to reject the stale `resource_version` precondition with `Conflict`), Sherlock leaves Worker B's lease intact and raises `LockNotOwnedException`.
+  - On `FileLock`, the owner check inside the OS `.lock` mutex sees Worker B's owner ID, leaves Worker B's metadata intact, and raises `LockNotOwnedException`.
+  - On `MCLock`, if `get()` sees Worker B's owner ID, `release()` raises `LockNotOwnedException` (note: `MCLock`'s check-then-delete is not atomic if Worker A pauses *between* `get()` and `delete()`).
 - Worker B's lock remains active (`lock_b.locked() is True` and `lock_b.renew() is True`).
 
 **Test coverage:**
