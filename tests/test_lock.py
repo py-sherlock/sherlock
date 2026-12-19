@@ -5,7 +5,9 @@ from __future__ import annotations
 import concurrent.futures
 import datetime
 import json
+import os
 import pathlib
+import stat
 import sys
 import time
 from unittest.mock import Mock, patch
@@ -614,6 +616,34 @@ class TestFileLock:
         assert lock._data_file.read_text() == before
         assert list(tmp_path.glob("*.tmp")) == []
         lock.release()
+
+    def test_nested_key_long_key_and_umask_permissions(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # Nested lock key (e.g. "team/job") places temp file in parent directory
+        (tmp_path / "team").mkdir()
+        nested = sherlock.FileLock("team/job", client=tmp_path, expire=30)
+        assert nested.acquire() is True
+        assert nested.renew() is True
+        assert list((tmp_path / "team").glob("*.tmp")) == []
+        nested.release()
+
+        # Near-255-byte key still fits within filesystem filename limits
+        long_key = "k" * 245
+        long_lock = sherlock.FileLock(long_key, client=tmp_path, expire=30)
+        assert long_lock.acquire() is True
+        assert long_lock.renew() is True
+        assert list(tmp_path.glob("*.tmp")) == []
+
+        # Metadata permissions follow process umask (matching standard open/write_text)
+        if os.name == "posix":
+            baseline = tmp_path / "baseline"
+            baseline.write_text("", encoding="utf-8")
+            assert stat.S_IMODE(long_lock._data_file.stat().st_mode) == stat.S_IMODE(
+                baseline.stat().st_mode
+            )
+
+        long_lock.release()
 
 
 @pytest.mark.parametrize(

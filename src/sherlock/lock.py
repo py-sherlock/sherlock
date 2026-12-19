@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import tempfile
 import time
 import typing
@@ -698,15 +699,28 @@ class FileLock(BaseLock):
         payload = json.dumps(data)
         tmp_path: pathlib.Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=self.client,
-                prefix=f".{self._key_name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp:
-                tmp_path = pathlib.Path(tmp.name)
+            while True:
+                candidate = (
+                    self._data_file.parent / f".sherlock.{secrets.token_hex(8)}.tmp"
+                )
+                try:
+                    fd = os.open(
+                        candidate,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o666,
+                    )
+                except FileExistsError:
+                    continue
+                tmp_path = candidate
+                break
+
+            try:
+                tmp = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+
+            with tmp:
                 tmp.write(payload)
                 tmp.flush()
                 os.fsync(tmp.fileno())
