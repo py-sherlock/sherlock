@@ -1,11 +1,8 @@
-"""
-    lock
-    ~~~~
+"""Distributed lock implementations."""
 
-    A generic lock.
-"""
 from __future__ import annotations
 
+import contextlib
 import datetime
 import importlib
 import json
@@ -15,164 +12,92 @@ import tempfile
 import time
 import typing
 import uuid
+from typing import Any, Self
 
 if typing.TYPE_CHECKING:
+    from types import TracebackType
+
     import filelock
     import kubernetes
 
 
 __all__ = [
+    "BaseLock",
+    "FileLock",
+    "KubernetesLock",
     "Lock",
     "LockException",
     "LockTimeoutException",
-    "RedisLock",
     "MCLock",
-    "KubernetesLock",
-    "FileLock",
+    "RedisLock",
 ]
+
+_RFC_1123_DNS_LABEL = re.compile(r"^(?![0-9]+$)(?!-)[a-zA-Z0-9-]{1,63}(?<!-)$")
 
 
 class LockException(Exception):
-    """
-    Generic exception for Locks.
-    """
-
-    pass
+    """Generic exception for lock errors."""
 
 
 class LockTimeoutException(Exception):
-    """
-    Raised whenever timeout occurs while trying to acquire lock.
-    """
-
-    pass
+    """Raised whenever a timeout elapses while trying to acquire a lock."""
 
 
-class BaseLock(object):
-    """
-    Interface for implementing custom Lock implementations. This class must be
-    sub-classed in order to implement a custom Lock with custom logic or
-    different backend or both.
+class BaseLock:
+    """Base interface for implementing lock backends.
 
-    Basic Usage (an example of our imaginary datastore)
-
-    >>> class MyLock(BaseLock):
-    ...     def __init__(self, lock_name, **kwargs):
-    ...         super(MyLock, self).__init__(lock_name, **kwargs)
-    ...         if self.client is None:
-    ...             self.client = mybackend.Client(host='localhost', port=1234)
-    ...         self._owner = None
-    ...
-    ...     def _acquire(self):
-    ...         if self.client.get(self.lock_name) is not None:
-    ...             owner = str(uuid.uuid4()) # or anythin you want
-    ...             self.client.set(self.lock_name, owner)
-    ...             self._owner = owner
-    ...             if self.expire is not None:
-    ...                 self.client.expire(self.lock_name, self.expire)
-    ...             return True
-    ...         return False
-    ...
-    ...     def _release(self):
-    ...         if self._owner is not None:
-    ...             lock_val = self.client.get(self.lock_name)
-    ...             if lock_val == self._owner:
-    ...                 self.client.delete(self.lock_name)
-    ...
-    ...     def _locked(self):
-    ...         if self.client.get(self.lock_name) is not None:
-    ...             return True
-    ...         return False
+    Subclass `BaseLock` and implement `_acquire`, `_release`, `_renew`, and
+    `_locked` to create a custom lock backend.
     """
 
-    def __init__(self, lock_name, **kwargs):
+    def __init__(self, lock_name: str, **kwargs: Any) -> None:
+        """Initialize a lock instance.
+
+        Args:
+            lock_name: Name uniquely identifying the lock across processes.
+            **kwargs: Optional overrides for global configuration:
+                `namespace` (`str | None`), `expire` (`float | None`),
+                `timeout` (`float`), `retry_interval` (`float`), and `client`.
         """
-        :param str lock_name: name of the lock to uniquely identify the lock
-                              between processes.
-        :param str namespace: Optional namespace to namespace lock keys for
-                              your application in order to avoid conflicts.
-        :param float expire: set lock expiry time. If explicitly set to `None`,
-                             lock will not expire.
-        :param float timeout: set timeout to acquire lock
-        :param float retry_interval: set interval for trying acquiring lock
-                                     after the timeout interval has elapsed.
-        :param client: supported client object for the backend of your choice.
-        """
-        # Lazy to avoid circular
         from . import _configuration
 
-        self.lock_name = lock_name
-
-        if kwargs.get("namespace"):
-            self.namespace = kwargs["namespace"]
-        else:
-            self.namespace = _configuration.namespace
-
-        if "expire" in kwargs:
-            self.expire = kwargs["expire"]
-        else:
-            self.expire = _configuration.expire
-
-        if "timeout" in kwargs:
-            self.timeout = kwargs["timeout"]
-        else:
-            self.timeout = _configuration.timeout
-
-        if "retry_interval" in kwargs:
-            self.retry_interval = kwargs["retry_interval"]
-        else:
-            self.retry_interval = _configuration.retry_interval
-
-        if kwargs.get("client"):
-            self.client = kwargs["client"]
-        else:
-            self.client = None
+        self.lock_name: str = lock_name
+        self.namespace: str | None = (
+            kwargs["namespace"] if kwargs.get("namespace") else _configuration.namespace
+        )
+        self.expire: float | None = kwargs.get("expire", _configuration.expire)
+        self.timeout: float = kwargs.get("timeout", _configuration.timeout)
+        self.retry_interval: float = kwargs.get(
+            "retry_interval", _configuration.retry_interval
+        )
+        self.client: Any = kwargs["client"] if kwargs.get("client") else None
 
     @property
-    def _locked(self):
-        """
-        Implementation of method to check if lock has been acquired. Must be
-        implemented in the sub-class.
-
-        :returns: if the lock is acquired or not
-        :rtype: bool
-        """
-
+    def _locked(self) -> bool:
+        """Backend-specific check for whether the lock is currently held."""
         raise NotImplementedError("Must be implemented in the sub-class.")
 
-    def locked(self):
-        """
-        Return if the lock has been acquired or not.
-
-        :returns: True indicating that a lock has been acquired ot a
-                  shared resource is locked.
-        :rtype: bool
-        """
-
+    def locked(self) -> bool:
+        """Return whether the lock is currently held."""
         return self._locked
 
-    def _acquire(self):
-        """
-        Implementation of acquiring a lock in a non-blocking fashion. Must be
-        implemented in the sub-class. :meth:`acquire` makes use of this
-        implementation to provide blocking and non-blocking implementations.
-
-        :returns: if the lock was successfully acquired or not
-        :rtype: bool
-        """
-
+    def _acquire(self) -> bool:
+        """Backend-specific non-blocking acquire implementation."""
         raise NotImplementedError("Must be implemented in the sub-class.")
 
-    def acquire(self, blocking=True):
-        """
-        Acquire a lock, blocking or non-blocking.
+    def acquire(self, blocking: bool = True) -> bool:
+        """Acquire the lock in blocking or non-blocking mode.
 
-        :param bool blocking: acquire a lock in a blocking or non-blocking
-                              fashion. Defaults to True.
-        :returns: if the lock was successfully acquired or not
-        :rtype: bool
-        """
+        Args:
+            blocking: If `True`, retry until acquired or `self.timeout` elapses.
+                If `False`, attempt once and return immediately.
 
+        Returns:
+            `True` if the lock was acquired, `False` otherwise (non-blocking).
+
+        Raises:
+            LockTimeoutException: If `blocking=True` and the timeout elapses.
+        """
         if blocking is True:
             deadline = time.monotonic() + self.timeout
             while True:
@@ -186,228 +111,112 @@ class BaseLock(object):
                 f"Timeout elapsed after {self.timeout} seconds "
                 "while trying to acquire lock."
             )
-        else:
-            return self._acquire()
+        return self._acquire()
 
-    def _release(self):
-        """
-        Implementation of releasing an acquired lock. Must be implemented in
-        the sub-class.
-        """
-
+    def _release(self) -> None:
+        """Backend-specific release implementation."""
         raise NotImplementedError("Must be implemented in the sub-class.")
 
-    def release(self):
-        """
-        Release a lock.
-        """
-
-        return self._release()
+    def release(self) -> None:
+        """Release an acquired lock."""
+        self._release()
 
     def _renew(self) -> bool:
-        """
-        Implementation of renewing an acquired lock. Must be implemented in
-        the sub-class.
-        """
-        raise NotImplementedError("Must be implemented in the sub-class")
+        """Backend-specific renewal implementation."""
+        raise NotImplementedError("Must be implemented in the sub-class.")
 
     def renew(self) -> bool:
-        """
-        Renew a lock that is already acquired.
+        """Renew an acquired lock's expiration time.
+
+        Returns:
+            `True` if the lock was successfully renewed, `False` if it has
+            expired or is now held by another owner.
         """
         return self._renew()
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         self.acquire()
         return self
 
-    def __exit__(self, exc_type, exc_value, traceback):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
         self.release()
 
-    def __del__(self):
-        try:
+    def __del__(self) -> None:
+        try:  # noqa: SIM105
             self.release()
         except (LockException, NotImplementedError, AttributeError):
             pass
 
 
 class Lock(BaseLock):
-    """
-    A general lock that inherits global coniguration and provides locks with
-    the configured backend.
+    """Generic proxy lock using the globally configured Sherlock backend.
 
-    .. note:: to use :class:`Lock` class, you must configure the global backend
-              to use a particular backend. If the global backend is not set,
-              calling any method on instances of :class:`Lock` will throw
-              exceptions.
-
-    Basic Usage:
-
-    >>> import sherlock
-    >>> from sherlock import Lock
-    >>>
-    >>> sherlock.configure(sherlock.backends.REDIS)
-    >>>
-    >>> # Create a lock instance
-    >>> lock = Lock('my_lock')
-    >>>
-    >>> # Acquire a lock in Redis running on localhost
-    >>> lock.acquire()
-    True
-    >>>
-    >>> # Check if the lock has been acquired
-    >>> lock.locked()
-    True
-    >>>
-    >>> # Release the acquired lock
-    >>> lock.release()
-    >>>
-    >>> # Check if the lock has been acquired
-    >>> lock.locked()
-    False
-    >>>
-    >>> import redis
-    >>> redis_client = redis.StrictRedis(host='X.X.X.X', port=6379, db=2)
-    >>> sherlock.configure(client=redis_client)
-    >>>
-    >>> # Acquire a lock in Redis running on X.X.X.X:6379
-    >>> lock.acquire()
-    >>>
-    >>> lock.locked()
-    True
-    >>>
-    >>> # Acquire a lock using the with_statement
-    >>> with Lock('my_lock') as lock:
-    ...     # do some stuff with your acquired resource
-    ...     pass
+    Configure a global backend first via `sherlock.configure(...)`.
     """
 
-    def __init__(self, lock_name, **kwargs):
-        """
-        :param str lock_name: name of the lock to uniquely identify the lock
-                              between processes.
-        :param str namespace: Optional namespace to namespace lock keys for
-                              your application in order to avoid conflicts.
-        :param float expire: set lock expiry time. If explicitly set to `None`,
-                             lock will not expire.
-        :param float timeout: set timeout to acquire lock
-        :param float retry_interval: set interval for trying acquiring lock
-                                     after the timeout interval has elapsed.
+    def __init__(self, lock_name: str, **kwargs: Any) -> None:
+        """Initialize a generic proxy lock.
 
-        .. Note:: this Lock object does not accept a custom lock backend store
-                  client object. It instead uses the global custom client
-                  object.
+        Args:
+            lock_name: Name uniquely identifying the lock across processes.
+            **kwargs: Optional overrides for `namespace`, `expire`, `timeout`,
+                and `retry_interval`. Passing `client` raises `TypeError`.
+
+        Raises:
+            TypeError: If a custom `client` keyword argument is provided.
         """
-        # Lazy to avoid circular
         from . import _configuration
 
-        # Raise exception if client keyword argument is found
         if "client" in kwargs:
-            raise TypeError("Lock object does not accept a custom client " "object")
-        super(Lock, self).__init__(lock_name, **kwargs)
+            raise TypeError("Lock object does not accept a custom client object")
+        super().__init__(lock_name, **kwargs)
 
-        try:
+        with contextlib.suppress(ValueError):
             self.client = _configuration.client
-        except ValueError:
-            pass
 
-        if self.client is None:
+        self._lock_proxy: BaseLock | None
+        if self.client is None or _configuration.backend is None:
             self._lock_proxy = None
         else:
-            kwargs.update(client=_configuration.client)
-            try:
-                self._lock_proxy = globals()[_configuration.backend["lock_class"]](
-                    lock_name, **kwargs
-                )
-            except KeyError:
-                self._lock_proxy = _configuration.backend["lock_class"](
-                    lock_name, **kwargs
-                )
+            kwargs["client"] = _configuration.client
+            lock_cls_ref = _configuration.backend["lock_class"]
+            lock_cls: type[BaseLock] = (
+                globals()[lock_cls_ref]
+                if isinstance(lock_cls_ref, str)
+                else lock_cls_ref
+            )
+            self._lock_proxy = lock_cls(lock_name, **kwargs)
 
-    def _acquire(self):
+    def _require_proxy(self) -> BaseLock:
         if self._lock_proxy is None:
             raise LockException(
                 "Lock backend has not been configured and "
                 "lock cannot be acquired or released. "
                 "Configure lock backend first."
             )
-        return self._lock_proxy.acquire(False)
+        return self._lock_proxy
 
-    def _release(self):
-        if self._lock_proxy is None:
-            raise LockException(
-                "Lock backend has not been configured and "
-                "lock cannot be acquired or released. "
-                "Configure lock backend first."
-            )
-        return self._lock_proxy.release()
+    def _acquire(self) -> bool:
+        return self._require_proxy().acquire(False)
+
+    def _release(self) -> None:
+        self._require_proxy().release()
 
     def _renew(self) -> bool:
-        if self._lock_proxy is None:
-            raise LockException(
-                "Lock backend has not been configured and "
-                "lock cannot be acquired or released. "
-                "Configure lock backend first."
-            )
-        return self._lock_proxy.renew()
+        return self._require_proxy().renew()
 
     @property
-    def _locked(self):
-        if self._lock_proxy is None:
-            raise LockException(
-                "Lock backend has not been configured and "
-                "lock cannot be acquired or released. "
-                "Configure lock backend first."
-            )
-        return self._lock_proxy.locked()
+    def _locked(self) -> bool:
+        return self._require_proxy().locked()
 
 
 class RedisLock(BaseLock):
-    """
-    Implementation of lock with Redis as the backend for synchronization.
-
-    Basic Usage:
-
-    >>> import redis
-    >>> import sherlock
-    >>> from sherlock import RedisLock
-    >>>
-    >>> # Global configuration of defaults
-    >>> sherlock.configure(expire=120, timeout=20)
-    >>>
-    >>> # Create a lock instance
-    >>> lock = RedisLock('my_lock')
-    >>>
-    >>> # Acquire a lock in Redis, global backend and client configuration need
-    >>> # not be configured since we are using a backend specific lock.
-    >>> lock.acquire()
-    True
-    >>>
-    >>> # Check if the lock has been acquired
-    >>> lock.locked()
-    True
-    >>>
-    >>> # Release the acquired lock
-    >>> lock.release()
-    >>>
-    >>> # Check if the lock has been acquired
-    >>> lock.locked()
-    False
-    >>>
-    >>> # Use this client object
-    >>> client = redis.StrictRedis()
-    >>>
-    >>> # Create a lock instance with custom client object
-    >>> lock = RedisLock('my_lock', client=client)
-    >>>
-    >>> # To override the defaults, just past the configurations as parameters
-    >>> lock = RedisLock('my_lock', client=client, expire=1, timeout=5)
-    >>>
-    >>> # Acquire a lock using the with_statement
-    >>> with RedisLock('my_lock') as lock:
-    ...     # do some stuff with your acquired resource
-    ...     pass
-    """
+    """Distributed lock backed by Redis."""
 
     _acquire_script = """
     local result = redis.call('SETNX', KEYS[1], ARGV[1])
@@ -441,56 +250,42 @@ class RedisLock(BaseLock):
     return result
     """
 
-    def __init__(self, lock_name, **kwargs):
-        """
-        :param str lock_name: name of the lock to uniquely identify the lock
-                              between processes.
-        :param str namespace: Optional namespace to namespace lock keys for
-                              your application in order to avoid conflicts.
-        :param float expire: set lock expiry time. If explicitly set to `None`,
-                             lock will not expire.
-        :param float timeout: set timeout to acquire lock
-        :param float retry_interval: set interval for trying acquiring lock
-                                     after the timeout interval has elapsed.
-        :param client: supported client object for the backend of your choice.
+    def __init__(self, lock_name: str, **kwargs: Any) -> None:
+        """Initialize a Redis-backed lock.
+
+        Requires the `redis` extra (`pip install sherlock[redis]`).
         """
         try:
             import redis
         except ImportError as exc:
             raise ImportError("Please install `sherlock` with `redis` extras.") from exc
 
-        super(RedisLock, self).__init__(lock_name, **kwargs)
+        super().__init__(lock_name, **kwargs)
 
         if self.client is None:
             self.client = redis.Redis(host="localhost", port=6379, db=0)
 
-        self._owner = None
+        self._owner: str | None = None
 
-        # Register Lua script
         self._acquire_func = self.client.register_script(self._acquire_script)
         self._release_func = self.client.register_script(self._release_script)
         self._renew_func = self.client.register_script(self._renew_script)
 
     @property
-    def _key_name(self):
+    def _key_name(self) -> str:
         if self.namespace is not None:
-            key = "%s_%s" % (self.namespace, self.lock_name)
-        else:
-            key = self.lock_name
-        return key
+            return f"{self.namespace}_{self.lock_name}"
+        return self.lock_name
 
-    def _acquire(self):
+    def _acquire(self) -> bool:
         owner = str(uuid.uuid4())
-        if self.expire is None:
-            expire = -1
-        else:
-            expire = self.expire
+        expire = -1 if self.expire is None else self.expire
         if self._acquire_func(keys=[self._key_name], args=[owner, expire]) != 1:
             return False
         self._owner = owner
         return True
 
-    def _release(self):
+    def _release(self) -> None:
         if self._owner is None:
             raise LockException("Lock was not set by this process.")
 
@@ -507,76 +302,22 @@ class RedisLock(BaseLock):
             raise LockException("Lock was not set by this process.")
 
         expire = -1 if self.expire is None else self.expire
-        if self._renew_func(keys=[self._key_name], args=[self._owner, expire]) != 1:
-            return False
-        return True
+        return bool(
+            self._renew_func(keys=[self._key_name], args=[self._owner, expire]) == 1
+        )
 
     @property
-    def _locked(self):
-        if self.client.get(self._key_name) is None:
-            return False
-        return True
+    def _locked(self) -> bool:
+        return self.client.get(self._key_name) is not None
 
 
 class MCLock(BaseLock):
-    """
-    Implementation of lock with Memcached as the backend for synchronization.
+    """Distributed lock backed by Memcached (via `pylibmc`)."""
 
-    Basic Usage:
+    def __init__(self, lock_name: str, **kwargs: Any) -> None:
+        """Initialize a Memcached-backed lock.
 
-    >>> import pylibmc
-    >>> import sherlock
-    >>> from sherlock import MCLock
-    >>>
-    >>> # Global configuration of defaults
-    >>> sherlock.configure(expire=120, timeout=20)
-    >>>
-    >>> # Create a lock instance
-    >>> lock = MCLock('my_lock')
-    >>>
-    >>> # Acquire a lock in Memcached, global backend and client configuration
-    >>> # need not be configured since we are using a backend specific lock.
-    >>> lock.acquire()
-    True
-    >>>
-    >>> # Check if the lock has been acquired
-    >>> lock.locked()
-    True
-    >>>
-    >>> # Release the acquired lock
-    >>> lock.release()
-    >>>
-    >>> # Check if the lock has been acquired
-    >>> lock.locked()
-    False
-    >>>
-    >>> # Use this client object
-    >>> client = pylibmc.Client(['X.X.X.X'], binary=True)
-    >>>
-    >>> # Create a lock instance with custom client object
-    >>> lock = MCLock('my_lock', client=client)
-    >>>
-    >>> # To override the defaults, just past the configurations as parameters
-    >>> lock = MCLock('my_lock', client=client, expire=1, timeout=5)
-    >>>
-    >>> # Acquire a lock using the with_statement
-    >>> with MCLock('my_lock') as lock:
-    ...     # do some stuff with your acquired resource
-    ...     pass
-    """
-
-    def __init__(self, lock_name, **kwargs):
-        """
-        :param str lock_name: name of the lock to uniquely identify the lock
-                              between processes.
-        :param str namespace: Optional namespace to namespace lock keys for
-                              your application in order to avoid conflicts.
-        :param float expire: set lock expiry time. If explicitly set to `None`,
-                             lock will not expire.
-        :param float timeout: set timeout to acquire lock
-        :param float retry_interval: set interval for trying acquiring lock
-                                     after the timeout interval has elapsed.
-        :param client: supported client object for the backend of your choice.
+        Requires the `memcached` extra (`pip install sherlock[memcached]`).
         """
         try:
             import pylibmc
@@ -585,51 +326,47 @@ class MCLock(BaseLock):
                 "Please install `sherlock` with `memcached` extras."
             ) from exc
 
-        super(MCLock, self).__init__(lock_name, **kwargs)
+        super().__init__(lock_name, **kwargs)
 
         if self.client is None:
             self.client = pylibmc.Client(["localhost"], binary=True)
 
-        self._owner = None
+        self._owner: str | None = None
 
     @property
-    def _key_name(self):
+    def _key_name(self) -> str:
         if self.namespace is not None:
-            key = "%s_%s" % (self.namespace, self.lock_name)
-        else:
-            key = self.lock_name
-        return key
+            return f"{self.namespace}_{self.lock_name}"
+        return self.lock_name
 
-    def _acquire(self):
+    def _acquire(self) -> bool:
         owner = str(uuid.uuid4())
-
-        _args = [self._key_name, str(owner)]
+        args: list[Any] = [self._key_name, owner]
         if self.expire is not None:
-            _args.append(self.expire)
-        # Set key only if it does not exist
-        if self.client.add(*_args) is True:
+            args.append(int(self.expire))
+
+        if self.client.add(*args) is True:
             self._owner = owner
             return True
-        else:
-            return False
+        return False
 
-    def _release(self):
+    def _release(self) -> None:
         if self._owner is None:
             raise LockException("Lock was not set by this process.")
 
         resp = self.client.get(self._key_name)
         if resp is not None:
-            if resp == str(self._owner):
+            if resp == self._owner:
                 self.client.delete(self._key_name)
                 self._owner = None
             else:
                 raise LockException(
                     "Lock could not be released because it "
-                    "was been acquired by this instance."
+                    "was not acquired by this instance."
                 )
         else:
             raise LockException(
-                "Lock could not be released as it has not " "been acquired"
+                "Lock could not be released as it has not been acquired."
             )
 
     def _renew(self) -> bool:
@@ -637,81 +374,41 @@ class MCLock(BaseLock):
             raise LockException("Lock was not set by this process.")
 
         resp = self.client.get(self._key_name)
-        if resp is not None:
-            if resp == str(self._owner):
-                _args = [self._key_name, self._owner]
-                if self.expire is not None:
-                    _args.append(self.expire)
-                # Update key with new TTL
-                self.client.set(*_args)
-                return True
+        if resp is not None and resp == self._owner:
+            args: list[Any] = [self._key_name, self._owner]
+            if self.expire is not None:
+                args.append(int(self.expire))
+            self.client.set(*args)
+            return True
         return False
 
     @property
-    def _locked(self):
-        return True if self.client.get(self._key_name) is not None else False
+    def _locked(self) -> bool:
+        return self.client.get(self._key_name) is not None
 
 
 class KubernetesLock(BaseLock):
-    """
-    Implementation of lock with Kubernetes resource as the backend for synchronization.
-
-    Basic Usage:
-
-    >>> import sherlock
-    >>> from sherlock import KubernetesLock
-    >>>
-    >>> # Global configuration of defaults
-    >>> sherlock.configure(expire=120, timeout=20)
-    >>>
-    >>> # Create a lock instance
-    >>> lock = KubernetesLock('my_lock', 'my_namespace')
-    >>>
-    >>> # To acquire a lock in Kubernetes, global backend and client configuration need
-    >>> # not be configured since we are using a backend specific lock.
-    >>> lock.acquire()
-    True
-    >>>
-    >>> # Check if the lock has been acquired
-    >>> lock.locked()
-    True
-    >>>
-    >>> # Release the acquired lock
-    >>> lock.release()
-    >>>
-    >>> # Check if the lock has been acquired
-    >>> lock.locked()
-    False
-    >>>
-    >>> # To override the defaults, just past the configurations as parameters
-    >>> lock = KubernetesLock(
-    ...     'my_lock', 'my_namespace', expire=1, timeout=5,
-    ... )
-    >>>
-    >>> # Acquire a lock using the with_statement
-    >>> with KubernetesLock('my_lock', 'my_namespace') as lock:
-    ...     # do some stuff with your acquired resource
-    ...     pass
-    """
+    """Distributed lock backed by Kubernetes `coordination.k8s.io/v1` Leases."""
 
     def __init__(
         self,
         lock_name: str,
         k8s_namespace: str,
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
-        """
-        :param str lock_name: name of the lock to uniquely identify the lock
-                              between processes.
-        :param str k8s_namespace: Kubernetes namespace to store the lock in.
-        :param str namespace: Namespace to namespace lock keys for
-                              your application in order to avoid conflicts.
-        :param float expire: set lock expiry time. If explicitly set to `None`,
-                             lock will not expire.
-        :param float timeout: set timeout to acquire lock
-        :param float retry_interval: set interval for trying acquiring lock
-                                     after the timeout interval has elapsed.
-        :param client: supported client object for the backend of your choice.
+        """Initialize a Kubernetes Lease-backed lock.
+
+        Requires the `kubernetes` extra (`pip install sherlock[kubernetes]`).
+
+        Args:
+            lock_name: RFC 1123 DNS label identifying the lock.
+            k8s_namespace: Kubernetes namespace in which the Lease is stored.
+            **kwargs: Optional overrides for `namespace`, `expire`, `timeout`,
+                `retry_interval`, and `client`.
+
+        Raises:
+            ValueError: If `lock_name`, `k8s_namespace`, or `namespace` does
+                not conform to RFC 1123 DNS label rules.
         """
         try:
             globals()["kubernetes"] = importlib.import_module("kubernetes")
@@ -724,57 +421,52 @@ class KubernetesLock(BaseLock):
 
         self.k8s_namespace = k8s_namespace
 
-        # Verify that all names are compatible with Kubernetes.
-        rfc_1123_dns_label = re.compile("^(?![0-9]+$)(?!-)[a-zA-Z0-9-]{,63}(?<!-)$")
         err_msg = (
             "{} must conform to RFC1123's definition of a DNS label for KubernetesLock"
         )
         for attr in ("lock_name", "k8s_namespace", "namespace"):
             value = getattr(self, attr)
-            if value is not None:
-                if rfc_1123_dns_label.match(getattr(self, attr)) is None:
-                    raise ValueError(err_msg.format(attr))
+            if value is not None and _RFC_1123_DNS_LABEL.match(value) is None:
+                raise ValueError(err_msg.format(attr))
 
         if self.client is None:
-            kubernetes.config.load_config()
+            kubernetes.config.load_config()  # type: ignore[no-untyped-call]
             self.client = kubernetes.client.CoordinationV1Api()
 
-        self._owner: typing.Optional[str] = None
+        self._owner: str | None = None
 
     @property
-    def _key_name(self):
+    def _key_name(self) -> str:
         if self.namespace is not None:
-            key = "%s-%s" % (self.namespace, self.lock_name)
-        else:
-            key = self.lock_name
-        return key
+            return f"{self.namespace}-{self.lock_name}"
+        return self.lock_name
+
+    @property
+    def _lease_duration_seconds(self) -> int | None:
+        return int(self.expire) if self.expire is not None else None
 
     def _expiry_time(self, lease: kubernetes.client.V1Lease) -> datetime.datetime:
         expiry_time = datetime.datetime.min.replace(tzinfo=datetime.UTC)
-        if (
-            lease.spec.renew_time is not None
-            and lease.spec.lease_duration_seconds is not None
-        ):
-            expiry_time = lease.spec.renew_time + datetime.timedelta(
-                seconds=lease.spec.lease_duration_seconds
+        spec = lease.spec
+        if spec is None:
+            return expiry_time
+        if spec.renew_time is not None and spec.lease_duration_seconds is not None:
+            expiry_time = spec.renew_time + datetime.timedelta(
+                seconds=spec.lease_duration_seconds
             )
-        elif lease.spec.lease_duration_seconds is None:
+        elif spec.lease_duration_seconds is None:
             expiry_time = datetime.datetime.max.replace(tzinfo=datetime.UTC)
         return expiry_time.astimezone(tz=datetime.UTC)
 
     def _has_expired(
         self, lease: kubernetes.client.V1Lease, now: datetime.datetime
     ) -> bool:
-        # Determine whether the Lease has expired.
         return now > self._expiry_time(lease)
 
-    def _create_lease(
-        self,
-        owner: str,
-    ) -> typing.Optional[kubernetes.client.V1Lease]:
+    def _create_lease(self, owner: str) -> kubernetes.client.V1Lease | None:
         now = self._now()
         try:
-            return self.client.create_namespaced_lease(
+            lease: kubernetes.client.V1Lease = self.client.create_namespaced_lease(
                 namespace=self.k8s_namespace,
                 body=kubernetes.client.V1Lease(
                     metadata=kubernetes.client.V1ObjectMeta(
@@ -784,58 +476,59 @@ class KubernetesLock(BaseLock):
                         holder_identity=owner,
                         acquire_time=now,
                         renew_time=now,
-                        lease_duration_seconds=self.expire,
+                        lease_duration_seconds=self._lease_duration_seconds,
                     ),
                 ),
             )
+            return lease
         except kubernetes.client.exceptions.ApiException as exc:
             if exc.reason == "Conflict":
-                # Someone has created the Lease before we did.
                 return None
             raise LockException("Failed to create Lock.") from exc
 
-    def _get_lease(self) -> typing.Optional[kubernetes.client.V1Lease]:
+    def _get_lease(self) -> kubernetes.client.V1Lease | None:
         try:
-            return self.client.read_namespaced_lease(
+            lease: kubernetes.client.V1Lease = self.client.read_namespaced_lease(
                 name=self._key_name,
                 namespace=self.k8s_namespace,
             )
+            return lease
         except kubernetes.client.exceptions.ApiException as exc:
             if exc.reason == "Not Found":
-                # Lease did not exist.
                 return None
             raise LockException("Failed to read Lock.") from exc
 
     def _replace_lease(
-        self,
-        lease: kubernetes.client.V1Lease,
-    ) -> typing.Optional[kubernetes.client.V1Lease]:
+        self, lease: kubernetes.client.V1Lease
+    ) -> kubernetes.client.V1Lease | None:
         try:
-            return self.client.replace_namespaced_lease(
+            replaced: kubernetes.client.V1Lease = self.client.replace_namespaced_lease(
                 name=self._key_name,
                 namespace=self.k8s_namespace,
                 body=lease,
             )
+            return replaced
         except kubernetes.client.exceptions.ApiException as exc:
             if exc.reason == "Conflict":
                 return None
             raise LockException("Failed to update Lock.") from exc
 
     def _delete_lease(self, lease: kubernetes.client.V1Lease) -> None:
+        resource_version = (
+            lease.metadata.resource_version if lease.metadata is not None else None
+        )
         try:
             self.client.delete_namespaced_lease(
                 name=self._key_name,
                 namespace=self.k8s_namespace,
                 body=kubernetes.client.V1DeleteOptions(
                     preconditions=kubernetes.client.V1Preconditions(
-                        resource_version=lease.metadata.resource_version
+                        resource_version=resource_version
                     )
                 ),
             )
         except kubernetes.client.exceptions.ApiException as exc:
             if exc.reason == "Not Found":
-                # The Lease has already been acquired by another
-                # instance which is fine.
                 return None
             raise LockException("Failed to release Lock.") from exc
 
@@ -845,46 +538,34 @@ class KubernetesLock(BaseLock):
     def _acquire(self) -> bool:
         owner = str(uuid.uuid4())
 
-        # The Lease object contains a `.metadata.resource_version` which
-        # protects us from race conditions in updating the Lease as described:
-        # https://blog.atomist.com/kubernetes-apply-replace-patch/.
+        # `.metadata.resource_version` guards against concurrent lease updates.
         lease = self._get_lease()
         if lease is None:
-            # Lease does not exist so let's create it in our name.
             if self._create_lease(owner) is not None:
-                # We created the Lease and so hold the Lock.
                 self._owner = owner
                 return True
-            else:
-                # We failed to create the Lease before someone else.
-                return False
+            return False
 
         now = self._now()
+        spec = lease.spec
+        if spec is None:
+            spec = kubernetes.client.V1LeaseSpec()
+            lease.spec = spec
+
         has_expired = self._has_expired(lease, now)
-        if owner != lease.spec.holder_identity:
+        if owner != spec.holder_identity:
             if not has_expired:
-                # Someone else holds the lock.
                 return False
 
-            else:
-                # Lock is available for us to take.
-                lease.spec.holder_identity = owner
-                lease.spec.acquire_time = now
-                lease.spec.renew_time = now
-                lease.spec.lease_duration_seconds = self.expire
-
+            spec.holder_identity = owner
+            spec.acquire_time = now
+            spec.renew_time = now
+            spec.lease_duration_seconds = self._lease_duration_seconds
         else:
-            # Same owner so do not set or modify Lease.
             return False
 
-        # The Lease object contains a `.metadata.resource_version` which
-        # protects us from race conditions in updating the Lease as described:
-        # https://blog.atomist.com/kubernetes-apply-replace-patch/.
         if self._replace_lease(lease) is None:
-            # Someone else has modified the Lease so we can't acquire the Lock
-            # safely.
             return False
-        # We succeeded in replacing the Lease so we now hold the lock.
         self._owner = owner
         return True
 
@@ -893,9 +574,11 @@ class KubernetesLock(BaseLock):
             raise LockException("Lock was not set by this process.")
 
         lease = self._get_lease()
-        if lease is not None and self._owner == lease.spec.holder_identity:
-            # The Lease object contains a `.metadata.resource_version` which
-            # protects us from race conditions in deleting the Lease.
+        if (
+            lease is not None
+            and lease.spec is not None
+            and self._owner == lease.spec.holder_identity
+        ):
             self._delete_lease(lease)
         self._owner = None
 
@@ -904,96 +587,37 @@ class KubernetesLock(BaseLock):
             raise LockException("Lock was not set by this process.")
 
         lease = self._get_lease()
-        if lease is not None and self._owner == lease.spec.holder_identity:
+        if (
+            lease is not None
+            and lease.spec is not None
+            and self._owner == lease.spec.holder_identity
+        ):
             now = self._now()
-            has_expired = self._has_expired(lease, now)
-
-            if has_expired:
+            if self._has_expired(lease, now):
                 return False
 
             lease.spec.acquire_time = now
             lease.spec.renew_time = now
-            lease.spec.lease_duration_seconds = self.expire
-            # The Lease object contains a `.metadata.resource_version` which
-            # protects us from race conditions in updating the Lease as described:
-            # https://blog.atomist.com/kubernetes-apply-replace-patch/.
-            if self._replace_lease(lease) is None:
-                # Someone else has modified the Lease before we renewed it so it
-                # must've expired.
-                return False
-            return True
+            lease.spec.lease_duration_seconds = self._lease_duration_seconds
+            return self._replace_lease(lease) is not None
 
         return False
 
     @property
-    def _locked(self):
+    def _locked(self) -> bool:
         lease = self._get_lease()
-
         if lease is None:
-            # Lease doesn't exist so can't be locked.
             return False
-
-        if self._has_expired(lease, self._now()):
-            # Lease exists but has expired.
-            return False
-        # Lease exists and has not expired.
-        return True
+        return not self._has_expired(lease, self._now())
 
 
 class FileLock(BaseLock):
-    """
-    Implementation of lock with the file system as the backend for synchronization.
+    """Inter-process lock backed by the local filesystem (via `filelock`)."""
 
-    Basic Usage:
+    def __init__(self, lock_name: str, **kwargs: Any) -> None:
+        """Initialize a filesystem-backed lock.
 
-    >>> import sherlock
-    >>> from sherlock import FileLock
-    >>>
-    >>> # Global configuration of defaults
-    >>> sherlock.configure(expire=120, timeout=20)
-    >>>
-    >>> # Create a lock instance
-    >>> lock = FileLock('my_lock')
-    >>>
-    >>> # To acquire a lock global backend and client configuration need
-    >>> # not be configured since we are using a backend specific lock.
-    >>> lock.acquire()
-    True
-    >>>
-    >>> # Check if the lock has been acquired
-    >>> lock.locked()
-    True
-    >>>
-    >>> # Release the acquired lock
-    >>> lock.release()
-    >>>
-    >>> # Check if the lock has been acquired
-    >>> lock.locked()
-    False
-    >>>
-    >>> # To override the defaults, just past the configurations as parameters
-    >>> lock = FileLock(
-    ...     'my_lock', expire=1, timeout=5,
-    ... )
-    >>>
-    >>> # Acquire a lock using the with_statement
-    >>> with FileLock('my_lock') as lock:
-    ...     # do some stuff with your acquired resource
-    ...     pass
-    """
-
-    def __init__(self, lock_name: str, **kwargs) -> None:
-        """
-        :param str lock_name: name of the lock to uniquely identify the lock
-                              between processes.
-        :param str namespace: Namespace to namespace lock keys for
-                              your application in order to avoid conflicts.
-        :param float expire: set lock expiry time. If explicitly set to `None`,
-                             lock will not expire.
-        :param float timeout: set timeout to acquire lock
-        :param float retry_interval: set interval for trying acquiring lock
-                                     after the timeout interval has elapsed.
-        :param client: supported client object for the backend of your choice.
+        Requires the `filelock` extra (`pip install sherlock[filelock]`).
         """
         try:
             globals()["filelock"] = importlib.import_module("filelock")
@@ -1008,17 +632,17 @@ class FileLock(BaseLock):
             self.client = pathlib.Path(tempfile.gettempdir()) / "sherlock"
         self.client.mkdir(parents=True, exist_ok=True)
 
-        self._owner: typing.Optional[str] = None
-        self._data_file = self.client / f"{self._key_name}.json"
-        self._lock_file = filelock.FileLock(self.client / f"{self._key_name}.lock")
+        self._owner: str | None = None
+        self._data_file: pathlib.Path = self.client / f"{self._key_name}.json"
+        self._lock_file: filelock.FileLock = filelock.FileLock(
+            self.client / f"{self._key_name}.lock"
+        )
 
     @property
-    def _key_name(self):
+    def _key_name(self) -> str:
         if self.namespace is not None:
-            key = "%s_%s" % (self.namespace, self.lock_name)
-        else:
-            key = self.lock_name
-        return key
+            return f"{self.namespace}_{self.lock_name}"
+        return self.lock_name
 
     def _now(self) -> datetime.datetime:
         return datetime.datetime.now(tz=datetime.UTC)
@@ -1030,7 +654,7 @@ class FileLock(BaseLock):
             expiry_time = datetime.datetime.max.replace(tzinfo=datetime.UTC)
         return expiry_time.isoformat()
 
-    def _has_expired(self, data: dict, now: datetime.datetime) -> bool:
+    def _has_expired(self, data: dict[str, Any], now: datetime.datetime) -> bool:
         expiry_time = datetime.datetime.fromisoformat(data["expiry_time"])
         if expiry_time.tzinfo is None:
             expiry_time = expiry_time.replace(tzinfo=datetime.UTC)
@@ -1041,32 +665,21 @@ class FileLock(BaseLock):
     def _acquire(self) -> bool:
         owner = str(uuid.uuid4())
 
-        # Make sure we have unique lock on the file.
         with self._lock_file:
             if self._data_file.exists():
                 data = json.loads(self._data_file.read_text())
 
                 now = self._now()
-                has_expired = self._has_expired(data, now)
                 if owner != data["owner"]:
-                    if not has_expired:
-                        # Someone else holds the lock.
+                    if not self._has_expired(data, now):
                         return False
-
-                    else:
-                        # Lock is available for us to take.
-                        data = {"owner": owner, "expiry_time": self._expiry_time()}
-
+                    data = {"owner": owner, "expiry_time": self._expiry_time()}
                 else:
-                    # Same owner so do not set or modify Lease.
                     return False
             else:
                 data = {"owner": owner, "expiry_time": self._expiry_time()}
 
-            # Write new data back to file.
             self._data_file.write_text(json.dumps(data))
-
-            # We succeeded in writing to the file so we now hold the lock.
             self._owner = owner
             return True
 
@@ -1077,7 +690,6 @@ class FileLock(BaseLock):
         with self._lock_file:
             if self._data_file.exists():
                 data = json.loads(self._data_file.read_text())
-
                 if self._owner == data["owner"]:
                     self._data_file.unlink()
         self._owner = None
@@ -1089,30 +701,20 @@ class FileLock(BaseLock):
         with self._lock_file:
             if self._data_file.exists():
                 data = json.loads(self._data_file.read_text())
-
                 now = self._now()
-                has_expired = self._has_expired(data, now)
                 if self._owner == data["owner"]:
-                    if has_expired:
+                    if self._has_expired(data, now):
                         return False
-                    # Refresh expiry time.
                     data["expiry_time"] = self._expiry_time()
                     self._data_file.write_text(json.dumps(data))
                     return True
         return False
 
     @property
-    def _locked(self):
+    def _locked(self) -> bool:
         with self._lock_file:
             if not self._data_file.exists():
-                # File doesn't exist so can't be locked.
                 return False
-
             data = json.loads(self._data_file.read_text())
 
-        if self._has_expired(data, self._now()):
-            # File exists but has expired.
-            return False
-
-        # Lock exists and has not expired.
-        return True
+        return not self._has_expired(data, self._now())
