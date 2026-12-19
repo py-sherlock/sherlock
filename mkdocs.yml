@@ -59,6 +59,7 @@ nav:
   - Home: index.md
   - Usage & Configuration: usage.md
   - Backends: backends.md
+  - Guarantees & API Contract: guarantees.md
   - Extending Sherlock: extending.md
   - API Reference: api.md
   - Changelog: changelog.md

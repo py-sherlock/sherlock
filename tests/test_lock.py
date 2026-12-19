@@ -5,7 +5,9 @@ from __future__ import annotations
 import concurrent.futures
 import datetime
 import json
+import os
 import pathlib
+import stat
 import sys
 import time
 from unittest.mock import Mock, patch
@@ -398,7 +400,9 @@ class TestKubernetesLock:
         lock._owner = "test-identity"
         now = lock._now()
         client.read_namespaced_lease.return_value = kubernetes.client.V1Lease(
-            metadata=kubernetes.client.V1ObjectMeta(name="lock", namespace="default"),
+            metadata=kubernetes.client.V1ObjectMeta(
+                name="lock", namespace="default", resource_version="42"
+            ),
             spec=kubernetes.client.V1LeaseSpec(
                 acquire_time=now,
                 holder_identity=lock._owner,
@@ -410,6 +414,36 @@ class TestKubernetesLock:
             kubernetes.client.exceptions.ApiException(reason="Conflict")
         )
         assert lock.renew() is False
+        body = client.replace_namespaced_lease.call_args.kwargs["body"]
+        assert body.metadata.resource_version == "42"
+
+    def test_release_precondition_conflict_between_read_and_delete(self) -> None:
+        client = Mock()
+        lock = sherlock.KubernetesLock("lock", "default", client=client)
+        lock._owner = "worker-a"
+        now = lock._now()
+        client.read_namespaced_lease.return_value = kubernetes.client.V1Lease(
+            metadata=kubernetes.client.V1ObjectMeta(
+                name="lock", namespace="default", resource_version="42"
+            ),
+            spec=kubernetes.client.V1LeaseSpec(
+                acquire_time=now,
+                holder_identity="worker-a",
+                lease_duration_seconds=60,
+                renew_time=now,
+            ),
+        )
+        # Simulate Worker B taking over the Lease (bumping resource_version)
+        # between read_namespaced_lease and delete_namespaced_lease.
+        client.delete_namespaced_lease.side_effect = (
+            kubernetes.client.exceptions.ApiException(reason="Conflict")
+        )
+
+        with pytest.raises(sherlock.LockException, match=r"Failed to release Lock\."):
+            lock.release()
+
+        delete_options = client.delete_namespaced_lease.call_args.kwargs["body"]
+        assert delete_options.preconditions.resource_version == "42"
 
 
 class TestFileLock:
@@ -540,6 +574,76 @@ class TestFileLock:
 
         assert max_active == 1
         assert counter == 30
+
+    def test_stale_holder_cannot_renew_or_release_successor_lock(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        lock_a = sherlock.FileLock("shared-lock", client=tmp_path, expire=0.1)
+        lock_b = sherlock.FileLock("shared-lock", client=tmp_path, expire=30)
+
+        assert lock_a.acquire() is True
+        # Pause Worker A beyond its lease expiry
+        time.sleep(0.15)
+        assert lock_b.acquire() is True
+
+        # Worker A resumes: cannot renew or release Worker B's lock
+        assert lock_a.renew() is False
+        lock_a.release()
+
+        assert lock_b.locked() is True
+        assert lock_b.renew() is True
+        lock_b.release()
+        assert lock_b.locked() is False
+
+    def test_metadata_write_is_atomic_and_cleans_up_temp_files(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        lock = sherlock.FileLock("atomic-lock", client=tmp_path, expire=30)
+        assert lock.acquire() is True
+        assert lock.renew() is True
+
+        # No stray .tmp files left in directory
+        assert list(tmp_path.glob("*.tmp")) == []
+
+        # Simulated failure during os.replace preserves existing valid metadata
+        before = lock._data_file.read_text()
+        with (
+            patch("sherlock.lock.os.replace", side_effect=OSError("disk full")),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            lock.renew()
+
+        assert lock._data_file.read_text() == before
+        assert list(tmp_path.glob("*.tmp")) == []
+        lock.release()
+
+    def test_nested_key_long_key_and_umask_permissions(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # Nested lock key (e.g. "team/job") places temp file in parent directory
+        (tmp_path / "team").mkdir()
+        nested = sherlock.FileLock("team/job", client=tmp_path, expire=30)
+        assert nested.acquire() is True
+        assert nested.renew() is True
+        assert list((tmp_path / "team").glob("*.tmp")) == []
+        nested.release()
+
+        # Near-255-byte key still fits within filesystem filename limits
+        long_key = "k" * 245
+        long_lock = sherlock.FileLock(long_key, client=tmp_path, expire=30)
+        assert long_lock.acquire() is True
+        assert long_lock.renew() is True
+        assert list(tmp_path.glob("*.tmp")) == []
+
+        # Metadata permissions follow process umask (matching standard open/write_text)
+        if os.name == "posix":
+            baseline = tmp_path / "baseline"
+            baseline.write_text("", encoding="utf-8")
+            assert stat.S_IMODE(long_lock._data_file.stat().st_mode) == stat.S_IMODE(
+                baseline.stat().st_mode
+            )
+
+        long_lock.release()
 
 
 @pytest.mark.parametrize(

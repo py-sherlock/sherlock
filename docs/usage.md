@@ -74,7 +74,7 @@ lock1.release()
 
 ## Renewing Locks
 
-Long-running jobs can extend a lock's TTL before it expires by calling `renew()`. It returns `True` if the lock is still owned by this instance and was extended, or `False` if it has already expired or been acquired by another owner:
+Long-running jobs can extend a lock's TTL before it expires by calling `renew()`. It returns `True` if the lock is still owned by this instance and was extended, or `False` if it has already expired or been acquired by another owner (see [Guarantees & API Contract](guarantees.md) for handling confirmed loss vs. indeterminate network errors):
 
 ```python
 with Lock("long_job", expire=30) as lock:

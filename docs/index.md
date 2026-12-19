@@ -60,4 +60,4 @@ with Lock("my_lock") as lock:
     lock.renew()
 ```
 
-Next steps: read [Usage & Configuration](usage.md), explore the supported [Backends](backends.md), or see how to build a custom backend in [Extending Sherlock](extending.md).
+Next steps: read [Usage & Configuration](usage.md), explore the supported [Backends](backends.md), review [Guarantees & API Contract](guarantees.md), or see how to build a custom backend in [Extending Sherlock](extending.md).

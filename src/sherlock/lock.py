@@ -6,8 +6,10 @@ import contextlib
 import datetime
 import importlib
 import json
+import os
 import pathlib
 import re
+import secrets
 import tempfile
 import time
 import typing
@@ -692,6 +694,43 @@ class FileLock(BaseLock):
             expiry_time = expiry_time.astimezone(tz=datetime.UTC)
         return now > expiry_time
 
+    def _write_data(self, data: dict[str, Any]) -> None:
+        """Atomically write lock metadata via a sibling temp file and os.replace."""
+        payload = json.dumps(data)
+        tmp_path: pathlib.Path | None = None
+        try:
+            while True:
+                candidate = (
+                    self._data_file.parent / f".sherlock.{secrets.token_hex(8)}.tmp"
+                )
+                try:
+                    fd = os.open(
+                        candidate,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o666,
+                    )
+                except FileExistsError:
+                    continue
+                tmp_path = candidate
+                break
+
+            try:
+                tmp = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+
+            with tmp:
+                tmp.write(payload)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, self._data_file)
+        except BaseException:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+            raise
+
     def _acquire(self) -> bool:
         owner = str(uuid.uuid4())
 
@@ -709,7 +748,7 @@ class FileLock(BaseLock):
             else:
                 data = {"owner": owner, "expiry_time": self._expiry_time()}
 
-            self._data_file.write_text(json.dumps(data))
+            self._write_data(data)
             self._owner = owner
             return True
 
@@ -736,7 +775,7 @@ class FileLock(BaseLock):
                     if self._has_expired(data, now):
                         return False
                     data["expiry_time"] = self._expiry_time()
-                    self._data_file.write_text(json.dumps(data))
+                    self._write_data(data)
                     return True
         return False
 
