@@ -265,6 +265,23 @@ class TestRedisLockIntegration:
         time.sleep(0.7)
         assert lock.locked() is False
 
+    def test_fencing_counter_error_does_not_leave_stuck_lock(
+        self, redis_client: redis.Redis
+    ) -> None:
+        with pytest.raises(ValueError, match="reserved suffix ':fencing_token'"):
+            sherlock.RedisLock("{test_lock}:fencing_token", client=redis_client)
+
+        # Simulate an external non-integer value occupying the counter key
+        redis_client.set("{test_lock}:fencing_token", "not-an-integer")
+        lock = sherlock.RedisLock(
+            "test_lock", client=redis_client, expire=None, fencing=True
+        )
+        with pytest.raises(sherlock.LockBackendException):
+            lock.acquire(blocking=False)
+        assert redis_client.get("test_lock") is None
+        assert lock._owner is None
+        assert lock.fencing_token is None
+
 
 class TestValkeyLockIntegration:
     def test_acquire(self, valkey_client: valkey.Valkey) -> None:
@@ -455,6 +472,23 @@ class TestValkeyLockIntegration:
         assert 0 < pttl <= 500
         time.sleep(0.7)
         assert lock.locked() is False
+
+    def test_fencing_counter_error_does_not_leave_stuck_lock(
+        self, valkey_client: valkey.Valkey
+    ) -> None:
+        with pytest.raises(ValueError, match="reserved suffix ':fencing_token'"):
+            sherlock.ValkeyLock("{test_lock}:fencing_token", client=valkey_client)
+
+        # Simulate an external non-integer value occupying the counter key
+        valkey_client.set("{test_lock}:fencing_token", "not-an-integer")
+        lock = sherlock.ValkeyLock(
+            "test_lock", client=valkey_client, expire=None, fencing=True
+        )
+        with pytest.raises(sherlock.LockBackendException):
+            lock.acquire(blocking=False)
+        assert valkey_client.get("test_lock") is None
+        assert lock._owner is None
+        assert lock.fencing_token is None
 
 
 class TestMCLockIntegration:

@@ -198,6 +198,7 @@ class TestRedisLock:
         client = Mock()
         script = Mock(side_effect=redis.RedisError("connection reset"))
         client.register_script.return_value = script
+        client.set.side_effect = redis.RedisError("connection reset")
         client.get.side_effect = redis.RedisError("connection reset")
         lock = sherlock.RedisLock("lock", client=client)
 
@@ -248,53 +249,64 @@ class TestRedisLock:
         with pytest.raises(ValueError, match="Redis Cluster hash tags"):
             sherlock.RedisLock("foo}bar", client=Mock(), fencing=True)
 
+    @pytest.mark.parametrize("fencing", [False, True])
+    @pytest.mark.parametrize(
+        ("lock_name", "namespace"),
+        [
+            ("{job}:fencing_token", None),
+            ("job:fencing_token", None),
+            ("job:fencing_token", "ns"),
+        ],
+    )
+    def test_reserved_fencing_suffix_is_rejected(
+        self,
+        fencing: bool,
+        lock_name: str,
+        namespace: str | None,
+    ) -> None:
+        with pytest.raises(ValueError, match="reserved suffix ':fencing_token'"):
+            sherlock.RedisLock(
+                lock_name, client=Mock(), namespace=namespace, fencing=fencing
+            )
+
     def test_subsecond_expire_passes_milliseconds_and_validates_on_mutate(
         self,
     ) -> None:
         client = Mock()
-        acquire_script = Mock(return_value=1)
+        client.set.return_value = True
         release_script = Mock(return_value=1)
         renew_script = Mock(return_value=1)
-        client.register_script.side_effect = [
-            acquire_script,
-            release_script,
-            renew_script,
-        ]
+        client.register_script.side_effect = [release_script, renew_script]
         lock = sherlock.RedisLock("lock", client=client, expire=0.5)
 
         assert lock.acquire(blocking=False) is True
-        assert acquire_script.call_args.kwargs["args"][1] == 500
+        assert client.set.call_args.kwargs == {"nx": True, "px": 500}
         assert lock.renew() is True
         assert renew_script.call_args.kwargs["args"][1] == 500
 
-        # Mutating expire to an invalid value fails before invoking Lua scripts
-        acquire_script.reset_mock()
+        # Mutating expire to an invalid value fails before touching the backend
+        client.set.reset_mock()
         renew_script.reset_mock()
         lock.expire = 0
         with pytest.raises(ValueError, match="positive finite number"):
             lock.acquire(blocking=False)
-        acquire_script.assert_not_called()
+        client.set.assert_not_called()
         with pytest.raises(ValueError, match="positive finite number"):
             lock.renew()
         renew_script.assert_not_called()
 
     def test_acquire_without_fencing_uses_single_key_and_no_token(self) -> None:
         client = Mock()
-        acquire_script = Mock(return_value=1)
+        client.set.return_value = True
         release_script = Mock(return_value=1)
         renew_script = Mock(return_value=1)
-        client.register_script.side_effect = [
-            acquire_script,
-            release_script,
-            renew_script,
-        ]
+        client.register_script.side_effect = [release_script, renew_script]
         lock = sherlock.RedisLock("lock", client=client, expire=30)
 
         assert lock.fencing is False
         assert lock.acquire(blocking=False) is True
         assert lock.fencing_token is None
-        assert acquire_script.call_args.kwargs["keys"] == ["lock"]
-        assert acquire_script.call_args.kwargs["args"][1] == 30000
+        client.set.assert_called_once_with("lock", lock._owner, nx=True, px=30000)
 
     def test_acquire_records_fencing_token_and_release_clears_it(self) -> None:
         client = Mock()
@@ -352,6 +364,7 @@ class TestValkeyLock:
         client.register_script.return_value = Mock(
             side_effect=valkey.ValkeyError("timeout")
         )
+        client.set.side_effect = valkey.ValkeyError("timeout")
         client.get.side_effect = valkey.ValkeyError("timeout")
         lock = sherlock.ValkeyLock("lock", client=client)
 
