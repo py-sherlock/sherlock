@@ -67,11 +67,28 @@ class TestBaseLock(unittest.TestCase):
     def test_acquire_obeys_retry_interval(self):
         lock = sherlock.lock.BaseLock("123", timeout=0.5, retry_interval=0.1)
         lock._acquire = Mock(return_value=False)
-        try:
-            lock.acquire()
-        except sherlock.LockTimeoutException:
-            pass
+        now = [0.0]
+
+        def fake_monotonic():
+            return now[0]
+
+        def fake_sleep(seconds):
+            now[0] += seconds
+
+        with (
+            patch("sherlock.lock.time.monotonic", side_effect=fake_monotonic),
+            patch("sherlock.lock.time.sleep", side_effect=fake_sleep) as mock_sleep,
+        ):
+            self.assertRaises(sherlock.LockTimeoutException, lock.acquire)
+
         self.assertEqual(lock._acquire.call_count, 6)
+        self.assertEqual(mock_sleep.call_count, 5)
+
+    def test_acquire_with_zero_timeout_tries_once(self):
+        lock = sherlock.lock.BaseLock("123", timeout=0, retry_interval=0.1)
+        lock._acquire = Mock(return_value=False)
+        self.assertRaises(sherlock.LockTimeoutException, lock.acquire)
+        self.assertEqual(lock._acquire.call_count, 1)
 
     def test_deleting_lock_object_releases_the_lock(self):
         lock = sherlock.lock.BaseLock("123")

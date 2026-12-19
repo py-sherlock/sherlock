@@ -174,18 +174,17 @@ class BaseLock(object):
         """
 
         if blocking is True:
-            timeout = self.timeout
-            while timeout >= 0:
-                if self._acquire() is not True:
-                    timeout -= self.retry_interval
-                    if timeout > 0:
-                        time.sleep(self.retry_interval)
-                else:
+            deadline = time.monotonic() + self.timeout
+            while True:
+                if self._acquire() is True:
                     return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(self.retry_interval, remaining))
             raise LockTimeoutException(
-                "Timeout elapsed after %s seconds "
-                "while trying to acquiring "
-                "lock." % self.timeout
+                f"Timeout elapsed after {self.timeout} seconds "
+                "while trying to acquire lock."
             )
         else:
             return self._acquire()
@@ -228,7 +227,7 @@ class BaseLock(object):
     def __del__(self):
         try:
             self.release()
-        except LockException:
+        except (LockException, NotImplementedError, AttributeError):
             pass
 
 
