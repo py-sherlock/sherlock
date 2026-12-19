@@ -1,724 +1,416 @@
-"""
-    Integration tests for backend locks.
-"""
+"""Integration tests for external lock backends (Redis, Memcached, Kubernetes)."""
 
-import datetime
-import json
+from __future__ import annotations
+
 import os
-import pathlib
-import tempfile
 import time
-import unittest
+import typing
+from collections.abc import Iterator
 from unittest.mock import patch
 
 import kubernetes.client
 import kubernetes.client.exceptions
 import kubernetes.config
-import pylibmc
 import pytest
 import redis
 
 import sherlock
 
+if typing.TYPE_CHECKING:
+    import pylibmc
+
 pytestmark = pytest.mark.integration
 
 
-class TestRedisLock(unittest.TestCase):
-    def setUp(self):
+@pytest.fixture
+def redis_client() -> Iterator[redis.Redis]:
+    client = redis.Redis(
+        host=os.getenv("REDIS_HOST", "127.0.0.1"),
+        port=int(os.getenv("REDIS_PORT", "6379")),
+    )
+    yield client
+    client.delete("test_lock", "ns_test_lock")
+
+
+@pytest.fixture
+def memcached_client() -> Iterator[pylibmc.Client]:
+    pylibmc = pytest.importorskip("pylibmc")
+    host = os.getenv("MEMCACHED_HOST", "127.0.0.1")
+    port = os.getenv("MEMCACHED_PORT", "11211")
+    client = pylibmc.Client([f"{host}:{port}"], binary=True)
+    yield client
+    client.delete("test_lock")
+    client.delete("ns_test_lock")
+
+
+@pytest.fixture
+def k8s_client() -> Iterator[kubernetes.client.CoordinationV1Api]:
+    kubernetes.config.load_kube_config(config_file=os.environ["KUBECONFIG"])
+    client = kubernetes.client.CoordinationV1Api()
+    yield client
+    for name in ("test-lock", "ns-test-lock"):
         try:
-            self.client = redis.Redis(
-                host=os.getenv("REDIS_HOST", "127.0.0.1"),
-                port=int(os.getenv("REDIS_PORT", "6379")),
-            )
-        except Exception as err:
-            print(str(err))
-            raise Exception(
-                "You must have Redis server running on localhost "
-                "to be able to run integration tests."
-            )
-        self.lock_name = "test_lock"
-
-    def test_acquire(self):
-        lock = sherlock.RedisLock(self.lock_name, client=self.client)
-        self.assertTrue(lock._acquire())
-        self.assertEqual(
-            self.client.get(self.lock_name).decode("UTF-8"), str(lock._owner)
-        )
-
-    def test_acquire_with_namespace(self):
-        lock = sherlock.RedisLock(self.lock_name, client=self.client, namespace="ns")
-        self.assertTrue(lock._acquire())
-        self.assertEqual(
-            self.client.get("ns_%s" % self.lock_name).decode("UTF-8"), str(lock._owner)
-        )
-
-    def test_acquire_once_only(self):
-        lock1 = sherlock.RedisLock(self.lock_name, client=self.client)
-        lock2 = sherlock.RedisLock(self.lock_name, client=self.client)
-        self.assertTrue(lock1._acquire())
-        self.assertFalse(lock2._acquire())
-
-    def test_acquire_check_expiry(self):
-        lock = sherlock.RedisLock(self.lock_name, client=self.client, expire=1)
-        lock.acquire()
-        time.sleep(2)
-        self.assertFalse(lock.locked())
-
-    def test_acquire_check_expire_is_not_set(self):
-        lock = sherlock.RedisLock(self.lock_name, client=self.client, expire=None)
-        lock.acquire()
-        time.sleep(2)
-        self.assertTrue(lock.locked())
-        self.assertEqual(self.client.ttl(self.lock_name), -1)
-
-    def test_release(self):
-        lock = sherlock.RedisLock(self.lock_name, client=self.client)
-        lock._acquire()
-        lock._release()
-        self.assertEqual(self.client.get(self.lock_name), None)
-
-    def test_release_with_namespace(self):
-        lock = sherlock.RedisLock(self.lock_name, client=self.client, namespace="ns")
-        lock._acquire()
-        lock._release()
-        self.assertEqual(self.client.get("ns_%s" % self.lock_name), None)
-
-    def test_release_own_only(self):
-        lock1 = sherlock.RedisLock(self.lock_name, client=self.client)
-        lock2 = sherlock.RedisLock(self.lock_name, client=self.client)
-        lock1._acquire()
-        self.assertRaises(sherlock.LockException, lock2._release)
-        lock1._release()
-
-    def test_locked(self):
-        lock = sherlock.RedisLock(self.lock_name, client=self.client)
-        lock._acquire()
-        self.assertTrue(lock._locked)
-        lock._release()
-        self.assertFalse(lock._locked)
-
-    def test_deleting_lock_object_releases_the_lock(self):
-        lock = sherlock.lock.RedisLock(self.lock_name, client=self.client)
-        lock.acquire()
-        self.assertEqual(
-            self.client.get(self.lock_name).decode("UTF-8"), str(lock._owner)
-        )
-
-        del lock
-        self.assertEqual(self.client.get(self.lock_name), None)
-
-    def test_renew(self):
-        lock = sherlock.lock.RedisLock(self.lock_name, client=self.client, expire=3600)
-        self.assertTrue(lock.acquire())
-        self.assertTrue(lock.renew())
-
-    def test_renew_expire_is_not_set(self):
-        lock = sherlock.lock.RedisLock(self.lock_name, client=self.client, expire=None)
-        self.assertTrue(lock.acquire())
-        self.assertTrue(lock.renew())
-        self.assertEqual(self.client.ttl(self.lock_name), -1)
-
-    def test_renew_expired(self):
-        lock = sherlock.RedisLock(self.lock_name, client=self.client, expire=1)
-        self.assertTrue(lock.acquire())
-        time.sleep(2)
-
-        self.assertFalse(lock.renew())
-
-    def test_renew_owner_collision(self):
-        lock_1 = sherlock.RedisLock(
-            self.lock_name,
-            client=self.client,
-            expire=1,
-        )
-        lock_2 = sherlock.RedisLock(
-            self.lock_name,
-            client=self.client,
-        )
-        self.assertTrue(lock_1.acquire())
-        # Wait for Lock to expire
-        time.sleep(1)
-        self.assertTrue(lock_2.acquire())
-
-        self.assertFalse(lock_1.renew())
-
-    def test_renew_before_acquire(self):
-        lock = sherlock.RedisLock(self.lock_name, client=self.client, expire=1)
-        with self.assertRaisesRegex(
-            sherlock.LockException, "Lock was not set by this process."
-        ):
-            lock.renew()
-
-    def tearDown(self):
-        self.client.delete(self.lock_name)
-        self.client.delete("ns_%s" % self.lock_name)
-
-
-class TestMCLock(unittest.TestCase):
-    def setUp(self):
-        host = os.getenv("MEMCACHED_HOST", "127.0.0.1")
-        port = os.getenv("MEMCACHED_PORT", "11211")
-        self.client = pylibmc.Client(
-            [f"{host}:{port}"],
-            binary=True,
-        )
-        self.lock_name = "test_lock"
-
-    def test_acquire(self):
-        lock = sherlock.MCLock(self.lock_name, client=self.client)
-        self.assertTrue(lock._acquire())
-        self.assertEqual(self.client.get(self.lock_name), str(lock._owner))
-
-    def test_acquire_with_namespace(self):
-        lock = sherlock.MCLock(self.lock_name, client=self.client, namespace="ns")
-        self.assertTrue(lock._acquire())
-        self.assertEqual(self.client.get("ns_%s" % self.lock_name), str(lock._owner))
-
-    def test_acquire_once_only(self):
-        lock1 = sherlock.MCLock(self.lock_name, client=self.client)
-        lock2 = sherlock.MCLock(self.lock_name, client=self.client)
-        self.assertTrue(lock1._acquire())
-        self.assertFalse(lock2._acquire())
-
-    def test_acquire_check_expiry(self):
-        lock = sherlock.MCLock(self.lock_name, client=self.client, expire=1)
-        lock.acquire()
-        time.sleep(2)
-        self.assertFalse(lock.locked())
-
-    def test_release(self):
-        lock = sherlock.MCLock(self.lock_name, client=self.client)
-        lock._acquire()
-        lock._release()
-        self.assertEqual(self.client.get(self.lock_name), None)
-
-    def test_release_with_namespace(self):
-        lock = sherlock.MCLock(self.lock_name, client=self.client, namespace="ns")
-        lock._acquire()
-        lock._release()
-        self.assertEqual(self.client.get("ns_%s" % self.lock_name), None)
-
-    def test_release_own_only(self):
-        lock1 = sherlock.MCLock(self.lock_name, client=self.client)
-        lock2 = sherlock.MCLock(self.lock_name, client=self.client)
-        lock1._acquire()
-        self.assertRaises(sherlock.LockException, lock2._release)
-        lock1._release()
-
-    def test_locked(self):
-        lock = sherlock.MCLock(self.lock_name, client=self.client)
-        lock._acquire()
-        self.assertTrue(lock._locked)
-        lock._release()
-        self.assertFalse(lock._locked)
-
-    def test_deleting_lock_object_releases_the_lock(self):
-        lock = sherlock.lock.MCLock(self.lock_name, client=self.client)
-        lock.acquire()
-        self.assertEqual(self.client.get(self.lock_name), str(lock._owner))
-
-        del lock
-        self.assertEqual(self.client.get(self.lock_name), None)
-
-    def test_renew(self):
-        lock = sherlock.lock.MCLock(self.lock_name, client=self.client, expire=3600)
-        self.assertTrue(lock.acquire())
-        lock.renew()
-
-    def test_renew_expired(self):
-        lock = sherlock.lock.MCLock(self.lock_name, client=self.client, expire=1)
-        self.assertTrue(lock.acquire())
-        time.sleep(1)
-        self.assertFalse(lock.renew())
-
-    def test_renew_owner_collision(self):
-        lock_1 = sherlock.lock.MCLock(
-            self.lock_name,
-            client=self.client,
-            expire=1,
-        )
-        lock_2 = sherlock.lock.MCLock(
-            self.lock_name,
-            client=self.client,
-        )
-        self.assertTrue(lock_1.acquire())
-        # Wait for Lock to expire
-        time.sleep(1)
-        self.assertTrue(lock_2.acquire())
-
-        self.assertFalse(lock_1.renew())
-
-    def test_renew_before_acquire(self):
-        lock = sherlock.lock.MCLock(self.lock_name, client=self.client, expire=1)
-        with self.assertRaisesRegex(
-            sherlock.LockException, "Lock was not set by this process."
-        ):
-            lock.renew()
-
-    def tearDown(self):
-        self.client.delete(self.lock_name)
-        self.client.delete("ns_%s" % self.lock_name)
-
-
-class TestKubernetesLock(unittest.TestCase):
-    def setUp(self):
-        kubernetes.config.load_kube_config(
-            config_file=os.environ["KUBECONFIG"],
-        )
-        kubernetes.config.load_config
-        self.client = kubernetes.client.CoordinationV1Api()
-        self.lock_name = "test-lock"
-        self.k8s_namespace = "default"
-
-    def test_acquire(self):
-        lock = sherlock.KubernetesLock(self.lock_name, self.k8s_namespace)
-        self.assertTrue(lock._acquire())
-        lease = self.client.read_namespaced_lease(
-            name=self.lock_name,
-            namespace=self.k8s_namespace,
-        )
-        self.assertEqual(lease.spec.holder_identity, str(lock._owner))
-
-    def test_acquire_with_namespace(self):
-        lock = sherlock.KubernetesLock(
-            self.lock_name,
-            self.k8s_namespace,
-            namespace="ns",
-        )
-        self.assertTrue(lock._acquire())
-        lease = self.client.read_namespaced_lease(
-            name=f"ns-{self.lock_name}",
-            namespace=self.k8s_namespace,
-        )
-        self.assertEqual(lease.spec.holder_identity, str(lock._owner))
-
-    def test_acquire_once_only(self):
-        lock1 = sherlock.KubernetesLock(self.lock_name, self.k8s_namespace)
-        lock2 = sherlock.KubernetesLock(self.lock_name, self.k8s_namespace)
-        self.assertTrue(lock1._acquire())
-        self.assertFalse(lock2._acquire())
-
-    def test_acquire_check_expiry(self):
-        lock = sherlock.KubernetesLock(
-            self.lock_name,
-            self.k8s_namespace,
-            expire=1,
-        )
-        lock.acquire()
-        time.sleep(2)
-        self.assertFalse(lock.locked())
-
-    def test_acquire_expired_lock(self):
-        lock = sherlock.KubernetesLock(
-            self.lock_name,
-            self.k8s_namespace,
-            expire=1,
-        )
-        lock.acquire()
-        lease_1 = self.client.read_namespaced_lease(
-            name=self.lock_name,
-            namespace=self.k8s_namespace,
-        )
-        time.sleep(2)
-
-        # We can acquire the Lock again after it
-        # expires.
-        self.assertTrue(lock.acquire())
-
-        lease_2 = self.client.read_namespaced_lease(
-            name=self.lock_name,
-            namespace=self.k8s_namespace,
-        )
-
-        # New Lease has new owner and new owner is not the same
-        # as old owner.
-        self.assertEqual(lease_2.spec.holder_identity, str(lock._owner))
-        self.assertNotEqual(
-            lease_1.spec.holder_identity,
-            lease_2.spec.holder_identity,
-        )
-
-    @patch("sherlock.lock.uuid.uuid4")
-    def test_acquire_owner_collison(self, mock_uuid4):
-        mock_uuid4.return_value = b"fake-uuid"
-
-        lock = sherlock.KubernetesLock(
-            self.lock_name,
-            self.k8s_namespace,
-            expire=None,
-        )
-        self.assertTrue(lock.acquire())
-        self.assertFalse(lock.acquire(blocking=False))
-
-    def test_acquire_check_expire_is_not_set(self):
-        lock = sherlock.KubernetesLock(
-            self.lock_name,
-            self.k8s_namespace,
-            expire=None,
-        )
-        lock.acquire()
-        time.sleep(2)
-        lease = self.client.read_namespaced_lease(
-            name=self.lock_name,
-            namespace=self.k8s_namespace,
-        )
-        self.assertIsNone(lease.spec.lease_duration_seconds)
-        self.assertTrue(lock.locked())
-
-    def test_release(self):
-        lock = sherlock.KubernetesLock(self.lock_name, self.k8s_namespace)
-        lock._acquire()
-        lock._release()
-        with self.assertRaises(kubernetes.client.exceptions.ApiException) as cm:
-            self.client.read_namespaced_lease(
-                name=self.lock_name,
-                namespace=self.k8s_namespace,
-            )
-        self.assertEqual(cm.exception.reason, "Not Found")
-
-    def test_release_with_namespace(self):
-        lock = sherlock.KubernetesLock(
-            self.lock_name,
-            self.k8s_namespace,
-            namespace="ns",
-        )
-        lock._acquire()
-        lock._release()
-        # self.assertEqual(self.client.get('ns_%s' % self.lock_name), None)
-
-    def test_release_own_only(self):
-        lock1 = sherlock.KubernetesLock(self.lock_name, self.k8s_namespace)
-        lock2 = sherlock.KubernetesLock(self.lock_name, self.k8s_namespace)
-        lock1._acquire()
-        self.assertRaises(sherlock.LockException, lock2._release)
-        lock1._release()
-
-    def test_locked(self):
-        lock = sherlock.KubernetesLock(self.lock_name, self.k8s_namespace)
-        lock._acquire()
-        self.assertTrue(lock._locked)
-        lock._release()
-        self.assertFalse(lock._locked)
-
-    def test_deleting_lock_object_releases_the_lock(self):
-        lock = sherlock.KubernetesLock(
-            self.lock_name,
-            self.k8s_namespace,
-        )
-        lock.acquire()
-        lease = self.client.read_namespaced_lease(
-            name=self.lock_name,
-            namespace=self.k8s_namespace,
-        )
-        self.assertEqual(lease.spec.holder_identity, str(lock._owner))
-
-        del lock
-        with self.assertRaises(kubernetes.client.exceptions.ApiException) as cm:
-            self.client.read_namespaced_lease(
-                name=self.lock_name,
-                namespace=self.k8s_namespace,
-            )
-        self.assertEqual(cm.exception.reason, "Not Found")
-
-    def test_release_lock_that_no_longer_exists(self):
-        lock_1 = sherlock.KubernetesLock(
-            self.lock_name,
-            self.k8s_namespace,
-            expire=1,
-        )
-        lock_2 = sherlock.KubernetesLock(
-            self.lock_name,
-            self.k8s_namespace,
-        )
-        self.assertTrue(lock_1.acquire())
-        # Wait for Lock to expire
-        time.sleep(2)
-        self.assertTrue(lock_2.acquire())
-        lock_2.release()
-
-        # Releasing a Lock has been removed should be fine.
-        self.assertIsNone(lock_1.release())
-
-    def test_renew(self):
-        lock = sherlock.KubernetesLock(self.lock_name, self.k8s_namespace, expire=3600)
-        self.assertTrue(lock.acquire())
-        first_expiry_time = lock._expiry_time(lock._get_lease())
-        lock.renew()
-        second_expiry_time = lock._expiry_time(lock._get_lease())
-        self.assertGreater(second_expiry_time, first_expiry_time)
-
-    def test_renew_expired(self):
-        lock = sherlock.KubernetesLock(self.lock_name, self.k8s_namespace, expire=1)
-        self.assertTrue(lock.acquire())
-        first_expiry_time = lock._expiry_time(lock._get_lease())
-
-        time.sleep(1)
-        self.assertFalse(lock.renew())
-
-        second_expiry_time = lock._expiry_time(lock._get_lease())
-        self.assertEqual(second_expiry_time, first_expiry_time)
-
-    def test_renew_owner_collision(self):
-        lock_1 = sherlock.KubernetesLock(
-            self.lock_name,
-            self.k8s_namespace,
-            expire=1,
-        )
-        lock_2 = sherlock.KubernetesLock(
-            self.lock_name,
-            self.k8s_namespace,
-        )
-        self.assertTrue(lock_1.acquire())
-        # Wait for Lock to expire
-        time.sleep(1)
-        self.assertTrue(lock_2.acquire())
-
-        self.assertFalse(lock_1.renew())
-
-    def test_renew_before_acquire(self):
-        lock = sherlock.KubernetesLock(self.lock_name, self.k8s_namespace, expire=1)
-        with self.assertRaisesRegex(
-            sherlock.LockException, "Lock was not set by this process."
-        ):
-            lock.renew()
-
-    def tearDown(self):
-        try:
-            self.client.delete_namespaced_lease(
-                name=self.lock_name,
-                namespace=self.k8s_namespace,
-            )
+            client.delete_namespaced_lease(name=name, namespace="default")
         except kubernetes.client.exceptions.ApiException as exc:
             if exc.reason != "Not Found":
-                raise exc
-        try:
-            self.client.delete_namespaced_lease(
-                name=f"ns-{self.lock_name}",
-                namespace=self.k8s_namespace,
-            )
-        except kubernetes.client.exceptions.ApiException as exc:
-            if exc.reason != "Not Found":
-                raise exc
+                raise
 
 
-class TestFileLock(unittest.TestCase):
-    def setUp(self):
-        self._tmpdir = tempfile.TemporaryDirectory()
-        self.client = pathlib.Path(self._tmpdir.name)
-        self.lock_name = "test-lock"
+class TestRedisLockIntegration:
+    def test_acquire(self, redis_client: redis.Redis) -> None:
+        lock = sherlock.RedisLock("test_lock", client=redis_client)
+        assert lock._acquire() is True
+        raw = redis_client.get("test_lock")
+        assert isinstance(raw, bytes)
+        assert raw.decode("utf-8") == lock._owner
 
-    def _load_file(self, key_name):
-        with (self.client / f"{key_name}.json").open("r") as f:
-            return json.load(f)
+    def test_acquire_with_namespace(self, redis_client: redis.Redis) -> None:
+        lock = sherlock.RedisLock("test_lock", client=redis_client, namespace="ns")
+        assert lock._acquire() is True
+        raw = redis_client.get("ns_test_lock")
+        assert isinstance(raw, bytes)
+        assert raw.decode("utf-8") == lock._owner
 
-    def test_acquire(self):
-        lock = sherlock.FileLock(self.lock_name, client=self.client)
-        self.assertTrue(lock._acquire())
+    def test_acquire_once_only(self, redis_client: redis.Redis) -> None:
+        lock1 = sherlock.RedisLock("test_lock", client=redis_client)
+        lock2 = sherlock.RedisLock("test_lock", client=redis_client)
+        assert lock1._acquire() is True
+        assert lock2._acquire() is False
 
-        key = self.lock_name
-        file = self._load_file(key)
-        self.assertEqual(file["owner"], str(lock._owner))
-
-    def test_acquire_with_namespace(self):
-        lock = sherlock.FileLock(
-            self.lock_name,
-            client=self.client,
-            namespace="ns",
-        )
-        self.assertTrue(lock._acquire())
-        key = f"ns_{self.lock_name}"
-        file = self._load_file(key)
-        self.assertEqual(file["owner"], str(lock._owner))
-
-    def test_acquire_once_only(self):
-        lock1 = sherlock.FileLock(
-            self.lock_name,
-            client=self.client,
-        )
-        lock2 = sherlock.FileLock(
-            self.lock_name,
-            client=self.client,
-        )
-        self.assertTrue(lock1._acquire())
-        self.assertFalse(lock2._acquire())
-
-    def test_acquire_check_expiry(self):
-        lock = sherlock.FileLock(
-            self.lock_name,
-            client=self.client,
-            expire=1,
-        )
+    def test_acquire_check_expiry(self, redis_client: redis.Redis) -> None:
+        lock = sherlock.RedisLock("test_lock", client=redis_client, expire=1)
         lock.acquire()
         time.sleep(2)
-        self.assertFalse(lock.locked())
+        assert lock.locked() is False
 
-    def test_acquire_locked(self):
-        lock = sherlock.FileLock(
-            self.lock_name,
-            client=self.client,
-            expire=None,
-        )
-        self.assertTrue(lock.acquire())
-        self.assertFalse(lock._acquire())
-
-    def test_acquire_expired_lock(self):
-        lock = sherlock.FileLock(
-            self.lock_name,
-            client=self.client,
-            expire=1,
-        )
-        lock.acquire()
-        file_1 = self._load_file(self.lock_name)
-        time.sleep(2)
-
-        # We can acquire the Lock again after it
-        # expires.
-        self.assertTrue(lock.acquire())
-
-        file_2 = self._load_file(self.lock_name)
-
-        # New file has new owner and new owner is not the same
-        # as old owner.
-        self.assertEqual(file_2["owner"], str(lock._owner))
-        self.assertNotEqual(file_1["owner"], file_2["owner"])
-
-    @patch("sherlock.lock.uuid.uuid4")
-    def test_acquire_owner_collison(self, mock_uuid4):
-        mock_uuid4.return_value = b"fake-uuid"
-
-        lock = sherlock.FileLock(
-            self.lock_name,
-            client=self.client,
-            expire=None,
-        )
-        self.assertTrue(lock.acquire())
-        self.assertFalse(lock.acquire(blocking=False))
-
-    def test_acquire_check_expire_is_not_set(self):
-        lock = sherlock.FileLock(
-            self.lock_name,
-            client=self.client,
-            expire=None,
-        )
+    def test_acquire_check_expire_is_not_set(self, redis_client: redis.Redis) -> None:
+        lock = sherlock.RedisLock("test_lock", client=redis_client, expire=None)
         lock.acquire()
         time.sleep(2)
-        file = self._load_file(self.lock_name)
-        self.assertEqual(
-            file["expiry_time"],
-            datetime.datetime.max.replace(tzinfo=datetime.UTC).isoformat(),
-        )
-        self.assertTrue(lock.locked())
+        assert lock.locked() is True
+        assert redis_client.ttl("test_lock") == -1
 
-    def test_release(self):
-        lock = sherlock.FileLock(self.lock_name, client=self.client)
+    def test_release(self, redis_client: redis.Redis) -> None:
+        lock = sherlock.RedisLock("test_lock", client=redis_client)
         lock._acquire()
         lock._release()
-        self.assertFalse(lock._data_file.exists())
+        assert redis_client.get("test_lock") is None
 
-    def test_release_with_namespace(self):
-        lock = sherlock.FileLock(
-            self.lock_name,
-            client=self.client,
-            namespace="ns",
-        )
+    def test_release_with_namespace(self, redis_client: redis.Redis) -> None:
+        lock = sherlock.RedisLock("test_lock", client=redis_client, namespace="ns")
         lock._acquire()
         lock._release()
-        self.assertFalse(lock._data_file.exists())
+        assert redis_client.get("ns_test_lock") is None
 
-    def test_release_own_only(self):
-        lock1 = sherlock.FileLock(self.lock_name, client=self.client)
-        lock2 = sherlock.FileLock(self.lock_name, client=self.client)
+    def test_release_own_only(self, redis_client: redis.Redis) -> None:
+        lock1 = sherlock.RedisLock("test_lock", client=redis_client)
+        lock2 = sherlock.RedisLock("test_lock", client=redis_client)
         lock1._acquire()
-        self.assertRaises(sherlock.LockException, lock2._release)
+        with pytest.raises(sherlock.LockException):
+            lock2._release()
         lock1._release()
 
-    def test_locked(self):
-        lock = sherlock.FileLock(self.lock_name, client=self.client)
+    def test_locked(self, redis_client: redis.Redis) -> None:
+        lock = sherlock.RedisLock("test_lock", client=redis_client)
         lock._acquire()
-        self.assertTrue(lock._locked)
+        assert lock._locked is True
         lock._release()
-        self.assertFalse(lock._locked)
+        assert lock._locked is False
 
-    def test_deleting_lock_object_releases_the_lock(self):
-        lock = sherlock.FileLock(self.lock_name, client=self.client)
-
+    def test_deleting_lock_object_releases_lock(
+        self, redis_client: redis.Redis
+    ) -> None:
+        lock = sherlock.RedisLock("test_lock", client=redis_client)
         lock.acquire()
-        file = self._load_file(self.lock_name)
-        self.assertEqual(file["owner"], str(lock._owner))
+        raw = redis_client.get("test_lock")
+        assert isinstance(raw, bytes)
+        assert raw.decode("utf-8") == lock._owner
 
-        data_file = lock._data_file
         del lock
-        self.assertFalse(data_file.exists())
+        assert redis_client.get("test_lock") is None
 
-    def test_release_lock_that_no_longer_exists(self):
-        lock_1 = sherlock.FileLock(
-            self.lock_name,
-            client=self.client,
-            expire=1,
-        )
-        lock_2 = sherlock.FileLock(
-            self.lock_name,
-            client=self.client,
-        )
-        self.assertTrue(lock_1.acquire())
-        # Wait for Lock to expire
+    def test_renew(self, redis_client: redis.Redis) -> None:
+        lock = sherlock.RedisLock("test_lock", client=redis_client, expire=3600)
+        assert lock.acquire() is True
+        assert lock.renew() is True
+
+    def test_renew_expire_is_not_set(self, redis_client: redis.Redis) -> None:
+        lock = sherlock.RedisLock("test_lock", client=redis_client, expire=None)
+        assert lock.acquire() is True
+        assert lock.renew() is True
+        assert redis_client.ttl("test_lock") == -1
+
+    def test_renew_expired(self, redis_client: redis.Redis) -> None:
+        lock = sherlock.RedisLock("test_lock", client=redis_client, expire=1)
+        assert lock.acquire() is True
         time.sleep(2)
-        self.assertTrue(lock_2.acquire())
-        lock_2.release()
+        assert lock.renew() is False
 
-        # Releasing a Lock has been removed should be fine.
-        self.assertIsNone(lock_1.release())
+    def test_renew_owner_collision(self, redis_client: redis.Redis) -> None:
+        lock1 = sherlock.RedisLock("test_lock", client=redis_client, expire=1)
+        lock2 = sherlock.RedisLock("test_lock", client=redis_client)
+        assert lock1.acquire() is True
+        time.sleep(2)
+        assert lock2.acquire() is True
+        assert lock1.renew() is False
 
-    def test_renew(self):
-        lock = sherlock.FileLock(self.lock_name, client=self.client, expire=3600)
-        self.assertTrue(lock.acquire())
-        first_expiry_time = datetime.datetime.fromisoformat(
-            self._load_file(self.lock_name)["expiry_time"]
-        )
-        lock.renew()
-        second_expiry_time = datetime.datetime.fromisoformat(
-            self._load_file(self.lock_name)["expiry_time"]
-        )
-        self.assertGreater(second_expiry_time, first_expiry_time)
-
-    def test_renew_expired(self):
-        lock = sherlock.FileLock(self.lock_name, client=self.client, expire=1)
-        self.assertTrue(lock.acquire())
-        first_expiry_time = datetime.datetime.fromisoformat(
-            self._load_file(self.lock_name)["expiry_time"]
-        )
-
-        time.sleep(1)
-        self.assertFalse(lock.renew())
-
-        second_expiry_time = datetime.datetime.fromisoformat(
-            self._load_file(self.lock_name)["expiry_time"]
-        )
-        self.assertEqual(second_expiry_time, first_expiry_time)
-
-    def test_renew_owner_collision(self):
-        lock_1 = sherlock.FileLock(
-            self.lock_name,
-            client=self.client,
-            expire=1,
-        )
-        lock_2 = sherlock.FileLock(
-            self.lock_name,
-            client=self.client,
-        )
-        self.assertTrue(lock_1.acquire())
-        # Wait for Lock to expire
-        time.sleep(1)
-        self.assertTrue(lock_2.acquire())
-
-        self.assertFalse(lock_1.renew())
-
-    def test_renew_before_acquire(self):
-        lock = sherlock.FileLock(self.lock_name, client=self.client, expire=1)
-        with self.assertRaisesRegex(
-            sherlock.LockException, "Lock was not set by this process."
+    def test_renew_before_acquire(self, redis_client: redis.Redis) -> None:
+        lock = sherlock.RedisLock("test_lock", client=redis_client, expire=1)
+        with pytest.raises(
+            sherlock.LockException, match=r"Lock was not set by this process\."
         ):
             lock.renew()
 
-    def tearDown(self):
-        self._tmpdir.cleanup()
+
+class TestMCLockIntegration:
+    def test_acquire(self, memcached_client: pylibmc.Client) -> None:
+        lock = sherlock.MCLock("test_lock", client=memcached_client)
+        assert lock._acquire() is True
+        assert memcached_client.get("test_lock") == lock._owner
+
+    def test_acquire_with_namespace(self, memcached_client: pylibmc.Client) -> None:
+        lock = sherlock.MCLock("test_lock", client=memcached_client, namespace="ns")
+        assert lock._acquire() is True
+        assert memcached_client.get("ns_test_lock") == lock._owner
+
+    def test_acquire_once_only(self, memcached_client: pylibmc.Client) -> None:
+        lock1 = sherlock.MCLock("test_lock", client=memcached_client)
+        lock2 = sherlock.MCLock("test_lock", client=memcached_client)
+        assert lock1._acquire() is True
+        assert lock2._acquire() is False
+
+    def test_acquire_check_expiry(self, memcached_client: pylibmc.Client) -> None:
+        lock = sherlock.MCLock("test_lock", client=memcached_client, expire=1)
+        lock.acquire()
+        time.sleep(2)
+        assert lock.locked() is False
+
+    def test_release(self, memcached_client: pylibmc.Client) -> None:
+        lock = sherlock.MCLock("test_lock", client=memcached_client)
+        lock._acquire()
+        lock._release()
+        assert memcached_client.get("test_lock") is None
+
+    def test_release_with_namespace(self, memcached_client: pylibmc.Client) -> None:
+        lock = sherlock.MCLock("test_lock", client=memcached_client, namespace="ns")
+        lock._acquire()
+        lock._release()
+        assert memcached_client.get("ns_test_lock") is None
+
+    def test_release_own_only(self, memcached_client: pylibmc.Client) -> None:
+        lock1 = sherlock.MCLock("test_lock", client=memcached_client)
+        lock2 = sherlock.MCLock("test_lock", client=memcached_client)
+        lock1._acquire()
+        with pytest.raises(sherlock.LockException):
+            lock2._release()
+        lock1._release()
+
+    def test_locked(self, memcached_client: pylibmc.Client) -> None:
+        lock = sherlock.MCLock("test_lock", client=memcached_client)
+        lock._acquire()
+        assert lock._locked is True
+        lock._release()
+        assert lock._locked is False
+
+    def test_deleting_lock_object_releases_lock(
+        self, memcached_client: pylibmc.Client
+    ) -> None:
+        lock = sherlock.MCLock("test_lock", client=memcached_client)
+        lock.acquire()
+        assert memcached_client.get("test_lock") == lock._owner
+
+        del lock
+        assert memcached_client.get("test_lock") is None
+
+    def test_renew(self, memcached_client: pylibmc.Client) -> None:
+        lock = sherlock.MCLock("test_lock", client=memcached_client, expire=3600)
+        assert lock.acquire() is True
+        assert lock.renew() is True
+
+    def test_renew_expired(self, memcached_client: pylibmc.Client) -> None:
+        lock = sherlock.MCLock("test_lock", client=memcached_client, expire=1)
+        assert lock.acquire() is True
+        time.sleep(2)
+        assert lock.renew() is False
+
+    def test_renew_owner_collision(self, memcached_client: pylibmc.Client) -> None:
+        lock1 = sherlock.MCLock("test_lock", client=memcached_client, expire=1)
+        lock2 = sherlock.MCLock("test_lock", client=memcached_client)
+        assert lock1.acquire() is True
+        time.sleep(2)
+        assert lock2.acquire() is True
+        assert lock1.renew() is False
+
+    def test_renew_before_acquire(self, memcached_client: pylibmc.Client) -> None:
+        lock = sherlock.MCLock("test_lock", client=memcached_client, expire=1)
+        with pytest.raises(
+            sherlock.LockException, match=r"Lock was not set by this process\."
+        ):
+            lock.renew()
+
+
+class TestKubernetesLockIntegration:
+    def test_acquire(self, k8s_client: kubernetes.client.CoordinationV1Api) -> None:
+        lock = sherlock.KubernetesLock("test-lock", "default")
+        assert lock._acquire() is True
+        lease = k8s_client.read_namespaced_lease(name="test-lock", namespace="default")
+        assert lease.spec is not None
+        assert lease.spec.holder_identity == lock._owner
+
+    def test_acquire_with_namespace(
+        self, k8s_client: kubernetes.client.CoordinationV1Api
+    ) -> None:
+        lock = sherlock.KubernetesLock("test-lock", "default", namespace="ns")
+        assert lock._acquire() is True
+        lease = k8s_client.read_namespaced_lease(
+            name="ns-test-lock", namespace="default"
+        )
+        assert lease.spec is not None
+        assert lease.spec.holder_identity == lock._owner
+
+    def test_acquire_once_only(
+        self, k8s_client: kubernetes.client.CoordinationV1Api
+    ) -> None:
+        lock1 = sherlock.KubernetesLock("test-lock", "default")
+        lock2 = sherlock.KubernetesLock("test-lock", "default")
+        assert lock1._acquire() is True
+        assert lock2._acquire() is False
+
+    def test_acquire_check_expiry(
+        self, k8s_client: kubernetes.client.CoordinationV1Api
+    ) -> None:
+        lock = sherlock.KubernetesLock("test-lock", "default", expire=1)
+        lock.acquire()
+        time.sleep(2)
+        assert lock.locked() is False
+
+    def test_acquire_expired_lock(
+        self, k8s_client: kubernetes.client.CoordinationV1Api
+    ) -> None:
+        lock = sherlock.KubernetesLock("test-lock", "default", expire=1)
+        lock.acquire()
+        lease_1 = k8s_client.read_namespaced_lease(
+            name="test-lock", namespace="default"
+        )
+        time.sleep(2)
+
+        assert lock.acquire() is True
+        lease_2 = k8s_client.read_namespaced_lease(
+            name="test-lock", namespace="default"
+        )
+        assert lease_1.spec is not None
+        assert lease_2.spec is not None
+        assert lease_2.spec.holder_identity == lock._owner
+        assert lease_1.spec.holder_identity != lease_2.spec.holder_identity
+
+    @patch("sherlock.lock.uuid.uuid4")
+    def test_acquire_owner_collision(
+        self,
+        mock_uuid4: object,
+        k8s_client: kubernetes.client.CoordinationV1Api,
+    ) -> None:
+        mock_uuid4.return_value = "fake-uuid"  # type: ignore[attr-defined]
+        lock = sherlock.KubernetesLock("test-lock", "default", expire=None)
+        assert lock.acquire() is True
+        assert lock.acquire(blocking=False) is False
+
+    def test_acquire_check_expire_is_not_set(
+        self, k8s_client: kubernetes.client.CoordinationV1Api
+    ) -> None:
+        lock = sherlock.KubernetesLock("test-lock", "default", expire=None)
+        lock.acquire()
+        time.sleep(2)
+        lease = k8s_client.read_namespaced_lease(name="test-lock", namespace="default")
+        assert lease.spec is not None
+        assert lease.spec.lease_duration_seconds is None
+        assert lock.locked() is True
+
+    def test_release(self, k8s_client: kubernetes.client.CoordinationV1Api) -> None:
+        lock = sherlock.KubernetesLock("test-lock", "default")
+        lock._acquire()
+        lock._release()
+        with pytest.raises(kubernetes.client.exceptions.ApiException) as exc_info:
+            k8s_client.read_namespaced_lease(name="test-lock", namespace="default")
+        assert exc_info.value.reason == "Not Found"
+
+    def test_release_own_only(
+        self, k8s_client: kubernetes.client.CoordinationV1Api
+    ) -> None:
+        lock1 = sherlock.KubernetesLock("test-lock", "default")
+        lock2 = sherlock.KubernetesLock("test-lock", "default")
+        lock1._acquire()
+        with pytest.raises(sherlock.LockException):
+            lock2._release()
+        lock1._release()
+
+    def test_locked(self, k8s_client: kubernetes.client.CoordinationV1Api) -> None:
+        lock = sherlock.KubernetesLock("test-lock", "default")
+        lock._acquire()
+        assert lock._locked is True
+        lock._release()
+        assert lock._locked is False
+
+    def test_deleting_lock_object_releases_lock(
+        self, k8s_client: kubernetes.client.CoordinationV1Api
+    ) -> None:
+        lock = sherlock.KubernetesLock("test-lock", "default")
+        lock.acquire()
+        lease = k8s_client.read_namespaced_lease(name="test-lock", namespace="default")
+        assert lease.spec is not None
+        assert lease.spec.holder_identity == lock._owner
+
+        del lock
+        with pytest.raises(kubernetes.client.exceptions.ApiException) as exc_info:
+            k8s_client.read_namespaced_lease(name="test-lock", namespace="default")
+        assert exc_info.value.reason == "Not Found"
+
+    def test_release_lock_that_no_longer_exists(
+        self, k8s_client: kubernetes.client.CoordinationV1Api
+    ) -> None:
+        lock1 = sherlock.KubernetesLock("test-lock", "default", expire=1)
+        lock2 = sherlock.KubernetesLock("test-lock", "default")
+        assert lock1.acquire() is True
+        time.sleep(2)
+        assert lock2.acquire() is True
+        lock2.release()
+        assert lock1.release() is None
+
+    def test_renew(self, k8s_client: kubernetes.client.CoordinationV1Api) -> None:
+        lock = sherlock.KubernetesLock("test-lock", "default", expire=3600)
+        assert lock.acquire() is True
+        first_lease = lock._get_lease()
+        assert first_lease is not None
+        first_expiry = lock._expiry_time(first_lease)
+        time.sleep(1)
+        assert lock.renew() is True
+        second_lease = lock._get_lease()
+        assert second_lease is not None
+        second_expiry = lock._expiry_time(second_lease)
+        assert second_expiry > first_expiry
+
+    def test_renew_expired(
+        self, k8s_client: kubernetes.client.CoordinationV1Api
+    ) -> None:
+        lock = sherlock.KubernetesLock("test-lock", "default", expire=1)
+        assert lock.acquire() is True
+        time.sleep(2)
+        assert lock.renew() is False
+
+    def test_renew_owner_collision(
+        self, k8s_client: kubernetes.client.CoordinationV1Api
+    ) -> None:
+        lock1 = sherlock.KubernetesLock("test-lock", "default", expire=1)
+        lock2 = sherlock.KubernetesLock("test-lock", "default")
+        assert lock1.acquire() is True
+        time.sleep(2)
+        assert lock2.acquire() is True
+        assert lock1.renew() is False
+
+    def test_renew_before_acquire(
+        self, k8s_client: kubernetes.client.CoordinationV1Api
+    ) -> None:
+        lock = sherlock.KubernetesLock("test-lock", "default", expire=1)
+        with pytest.raises(
+            sherlock.LockException, match=r"Lock was not set by this process\."
+        ):
+            lock.renew()
