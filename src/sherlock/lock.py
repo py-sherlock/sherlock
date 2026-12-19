@@ -93,7 +93,9 @@ class BaseLock:
 
         self.lock_name: str = lock_name
         self.namespace: str | None = (
-            kwargs["namespace"] if kwargs.get("namespace") else _configuration.namespace
+            kwargs["namespace"] or None
+            if "namespace" in kwargs
+            else _configuration.namespace
         )
         self.expire: float | None = _validate_expire(
             kwargs.get("expire", _configuration.expire)
