@@ -316,6 +316,18 @@ class TestMCLock:
         with pytest.raises(sherlock.LockBackendException):
             lock.release()
 
+    def test_release_when_delete_returns_false_raises_lock_not_owned(self) -> None:
+        pytest.importorskip("pylibmc")
+        client = Mock()
+        client.get.return_value = "owner-id"
+        client.delete.return_value = False
+        lock = sherlock.MCLock("lock", client=client, expire=30)
+        lock._owner = "owner-id"
+
+        with pytest.raises(sherlock.LockNotOwnedException):
+            lock.release()
+        assert lock._owner is None
+
 
 class TestKubernetesLock:
     def test_key_names_without_and_with_namespace(self) -> None:
@@ -441,7 +453,8 @@ class TestKubernetesLock:
         client.delete_namespaced_lease.side_effect = (
             kubernetes.client.exceptions.ApiException(reason="Not Found")
         )
-        lock.release()
+        with pytest.raises(sherlock.LockNotOwnedException):
+            lock.release()
         assert lock._owner is None
 
     def test_release_delete_failed(self) -> None:
@@ -509,9 +522,10 @@ class TestKubernetesLock:
             kubernetes.client.exceptions.ApiException(reason="Conflict")
         )
 
-        with pytest.raises(sherlock.LockException, match=r"Failed to release Lock\."):
+        with pytest.raises(sherlock.LockNotOwnedException):
             lock.release()
 
+        assert lock._owner is None
         delete_options = client.delete_namespaced_lease.call_args.kwargs["body"]
         assert delete_options.preconditions.resource_version == "42"
 
@@ -582,6 +596,32 @@ class TestKubernetesLock:
             kubernetes.client.exceptions.ApiException(status=404, reason="")
         )
         assert lock.locked() is False
+
+    def test_release_expired_unclaimed_lease_cleans_up_and_raises_not_owned(
+        self,
+    ) -> None:
+        client = Mock()
+        lock = sherlock.KubernetesLock("lock", "default", client=client, expire=5)
+        lock._owner = "worker-a"
+        expired = lock._now() - datetime.timedelta(seconds=60)
+        client.read_namespaced_lease.return_value = kubernetes.client.V1Lease(
+            metadata=kubernetes.client.V1ObjectMeta(
+                name="lock", namespace="default", resource_version="19"
+            ),
+            spec=kubernetes.client.V1LeaseSpec(
+                acquire_time=expired,
+                holder_identity="worker-a",
+                lease_duration_seconds=5,
+                renew_time=expired,
+            ),
+        )
+
+        with pytest.raises(sherlock.LockNotOwnedException):
+            lock.release()
+
+        assert lock._owner is None
+        delete_options = client.delete_namespaced_lease.call_args.kwargs["body"]
+        assert delete_options.preconditions.resource_version == "19"
 
 
 class TestFileLock:
@@ -726,12 +766,34 @@ class TestFileLock:
 
         # Worker A resumes: cannot renew or release Worker B's lock
         assert lock_a.renew() is False
-        lock_a.release()
+        with pytest.raises(sherlock.LockNotOwnedException):
+            lock_a.release()
 
         assert lock_b.locked() is True
         assert lock_b.renew() is True
         lock_b.release()
         assert lock_b.locked() is False
+
+    def test_release_when_file_deleted_raises_lock_not_owned(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        lock = sherlock.FileLock("missing-lock", client=tmp_path, expire=30)
+        assert lock.acquire() is True
+        lock._data_file.unlink()
+        with pytest.raises(sherlock.LockNotOwnedException):
+            lock.release()
+        assert lock._owner is None
+
+    def test_release_expired_unclaimed_file_cleans_up_and_raises_not_owned(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        lock = sherlock.FileLock("expired-lock", client=tmp_path, expire=0.05)
+        assert lock.acquire() is True
+        time.sleep(0.1)
+        with pytest.raises(sherlock.LockNotOwnedException):
+            lock.release()
+        assert lock._owner is None
+        assert not lock._data_file.exists()
 
     def test_metadata_write_is_atomic_and_cleans_up_temp_files(
         self, tmp_path: pathlib.Path
