@@ -13,6 +13,7 @@ Distributed inter-process locks for Python with a choice of backend.
 When multiple processes or distributed services access shared resources, distributed locks (mutexes) coordinate exclusive access. Sherlock provides a clean API modeled on Python's `threading.Lock` with pluggable backends:
 
 - **Redis** (`redis`)
+- **Valkey** (`valkey`)
 - **Memcached** (`pylibmc`)
 - **Kubernetes Leases** (`kubernetes`)
 - **Local Filesystem** (`filelock`)
@@ -24,6 +25,7 @@ Install Sherlock with only the backend extra(s) you need:
 
 ```bash
 pip install "sherlock[redis]"
+pip install "sherlock[valkey]"
 pip install "sherlock[memcached]"
 pip install "sherlock[kubernetes]"
 pip install "sherlock[filelock]"
@@ -77,9 +79,11 @@ You can instantiate backend-specific lock classes directly — even mixing multi
 ```python
 import pylibmc
 import redis
-from sherlock import FileLock, KubernetesLock, MCLock, RedisLock
+import valkey
+from sherlock import FileLock, KubernetesLock, MCLock, RedisLock, ValkeyLock
 
 redis_lock = RedisLock("my_lock", client=redis.Redis(host="localhost", port=6379))
+valkey_lock = ValkeyLock("my_vk_lock", client=valkey.Valkey(host="localhost", port=6379))
 mc_lock = MCLock("my_mc_lock", client=pylibmc.Client(["localhost"], binary=True))
 k8s_lock = KubernetesLock("my-lock", "default")
 file_lock = FileLock("my_file_lock")

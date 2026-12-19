@@ -1788,6 +1788,7 @@ all = [
     { name = "kubernetes" },
     { name = "pylibmc" },
     { name = "redis" },
+    { name = "valkey" },
 ]
 filelock = [
     { name = "filelock" },
@@ -1800,6 +1801,9 @@ memcached = [
 ]
 redis = [
     { name = "redis" },
+]
+valkey = [
+    { name = "valkey" },
 ]
 
 [package.dev-dependencies]
@@ -1832,9 +1836,10 @@ requires-dist = [
     { name = "kubernetes", marker = "extra == 'kubernetes'", specifier = ">=28.0" },
     { name = "pylibmc", marker = "extra == 'memcached'", specifier = ">=1.8.0" },
     { name = "redis", marker = "extra == 'redis'", specifier = ">=5.0" },
-    { name = "sherlock", extras = ["filelock", "kubernetes", "memcached", "redis"], marker = "extra == 'all'" },
+    { name = "sherlock", extras = ["filelock", "kubernetes", "memcached", "redis", "valkey"], marker = "extra == 'all'" },
+    { name = "valkey", marker = "extra == 'valkey'", specifier = ">=6.0" },
 ]
-provides-extras = ["all", "filelock", "kubernetes", "redis", "memcached"]
+provides-extras = ["all", "filelock", "kubernetes", "redis", "valkey", "memcached"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1922,6 +1927,18 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/d4/a4/bbf89623456fed491a6620fb1983795ae40d3bdd29baa3816895f4047240/urllib3-2.8.1.tar.gz", hash = "sha256:e7d3300530d62cdca7358781619e2d9ec169098e948ec0a2c5bef45b652f6b95", size = 538743, upload-time = "2026-12-15T06:58:42.355Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2a/6c/4df62db7d535c9b55abf7dfc92f86f15234eb82f7f45ce9ffc2be9f70743/urllib3-2.8.1-py3-none-any.whl", hash = "sha256:12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435", size = 137362, upload-time = "2026-12-15T06:58:41.065Z" },
+]
+
+[[package]]
+name = "valkey"
+version = "6.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "async-timeout", marker = "python_full_version < '3.11.3'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/90/c7/38b3ae24672abcc19e668858c4c8c4f7b7d0dda06973f46d755190452fdc/valkey-6.2.0.tar.gz", hash = "sha256:7337c493ce55d7fe58ab44c93c37f56552dad75f9512e97c5808374ab5af4939", size = 4596658, upload-time = "2026-10-12T10:24:28.403Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/da/10/84312ccb0d328702e27f2e79c18aa84004482dd1737dc58d2b352d7289e2/valkey-6.2.0-py3-none-any.whl", hash = "sha256:94a12c87cd070e356b2c89e2946fa582d9f65ec2e003ab1867e987220e2beae8", size = 261233, upload-time = "2026-10-12T10:24:26.871Z" },
 ]
 
 [[package]]

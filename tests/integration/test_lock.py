@@ -13,6 +13,7 @@ import kubernetes.client.exceptions
 import kubernetes.config
 import pytest
 import redis
+import valkey
 
 import sherlock
 
@@ -27,6 +28,16 @@ def redis_client() -> Iterator[redis.Redis]:
     client = redis.Redis(
         host=os.getenv("REDIS_HOST", "127.0.0.1"),
         port=int(os.getenv("REDIS_PORT", "6379")),
+    )
+    yield client
+    client.delete("test_lock", "ns_test_lock")
+
+
+@pytest.fixture
+def valkey_client() -> Iterator[valkey.Valkey]:
+    client = valkey.Valkey(
+        host=os.getenv("VALKEY_HOST", "127.0.0.1"),
+        port=int(os.getenv("VALKEY_PORT", "6380")),
     )
     yield client
     client.delete("test_lock", "ns_test_lock")
@@ -156,6 +167,114 @@ class TestRedisLockIntegration:
 
     def test_renew_before_acquire(self, redis_client: redis.Redis) -> None:
         lock = sherlock.RedisLock("test_lock", client=redis_client, expire=1)
+        with pytest.raises(
+            sherlock.LockException, match=r"Lock was not set by this process\."
+        ):
+            lock.renew()
+
+
+class TestValkeyLockIntegration:
+    def test_acquire(self, valkey_client: valkey.Valkey) -> None:
+        lock = sherlock.ValkeyLock("test_lock", client=valkey_client)
+        assert lock._acquire() is True
+        raw = valkey_client.get("test_lock")
+        assert isinstance(raw, bytes)
+        assert raw.decode("utf-8") == lock._owner
+
+    def test_acquire_with_namespace(self, valkey_client: valkey.Valkey) -> None:
+        lock = sherlock.ValkeyLock("test_lock", client=valkey_client, namespace="ns")
+        assert lock._acquire() is True
+        raw = valkey_client.get("ns_test_lock")
+        assert isinstance(raw, bytes)
+        assert raw.decode("utf-8") == lock._owner
+
+    def test_acquire_once_only(self, valkey_client: valkey.Valkey) -> None:
+        lock1 = sherlock.ValkeyLock("test_lock", client=valkey_client)
+        lock2 = sherlock.ValkeyLock("test_lock", client=valkey_client)
+        assert lock1._acquire() is True
+        assert lock2._acquire() is False
+
+    def test_acquire_check_expiry(self, valkey_client: valkey.Valkey) -> None:
+        lock = sherlock.ValkeyLock("test_lock", client=valkey_client, expire=1)
+        lock.acquire()
+        time.sleep(2)
+        assert lock.locked() is False
+
+    def test_acquire_check_expire_is_not_set(
+        self, valkey_client: valkey.Valkey
+    ) -> None:
+        lock = sherlock.ValkeyLock("test_lock", client=valkey_client, expire=None)
+        lock.acquire()
+        time.sleep(2)
+        assert lock.locked() is True
+        assert valkey_client.ttl("test_lock") == -1
+
+    def test_release(self, valkey_client: valkey.Valkey) -> None:
+        lock = sherlock.ValkeyLock("test_lock", client=valkey_client)
+        lock._acquire()
+        lock._release()
+        assert valkey_client.get("test_lock") is None
+
+    def test_release_with_namespace(self, valkey_client: valkey.Valkey) -> None:
+        lock = sherlock.ValkeyLock("test_lock", client=valkey_client, namespace="ns")
+        lock._acquire()
+        lock._release()
+        assert valkey_client.get("ns_test_lock") is None
+
+    def test_release_own_only(self, valkey_client: valkey.Valkey) -> None:
+        lock1 = sherlock.ValkeyLock("test_lock", client=valkey_client)
+        lock2 = sherlock.ValkeyLock("test_lock", client=valkey_client)
+        lock1._acquire()
+        with pytest.raises(sherlock.LockException):
+            lock2._release()
+        lock1._release()
+
+    def test_locked(self, valkey_client: valkey.Valkey) -> None:
+        lock = sherlock.ValkeyLock("test_lock", client=valkey_client)
+        lock._acquire()
+        assert lock._locked is True
+        lock._release()
+        assert lock._locked is False
+
+    def test_deleting_lock_object_releases_lock(
+        self, valkey_client: valkey.Valkey
+    ) -> None:
+        lock = sherlock.ValkeyLock("test_lock", client=valkey_client)
+        lock.acquire()
+        raw = valkey_client.get("test_lock")
+        assert isinstance(raw, bytes)
+        assert raw.decode("utf-8") == lock._owner
+
+        del lock
+        assert valkey_client.get("test_lock") is None
+
+    def test_renew(self, valkey_client: valkey.Valkey) -> None:
+        lock = sherlock.ValkeyLock("test_lock", client=valkey_client, expire=3600)
+        assert lock.acquire() is True
+        assert lock.renew() is True
+
+    def test_renew_expire_is_not_set(self, valkey_client: valkey.Valkey) -> None:
+        lock = sherlock.ValkeyLock("test_lock", client=valkey_client, expire=None)
+        assert lock.acquire() is True
+        assert lock.renew() is True
+        assert valkey_client.ttl("test_lock") == -1
+
+    def test_renew_expired(self, valkey_client: valkey.Valkey) -> None:
+        lock = sherlock.ValkeyLock("test_lock", client=valkey_client, expire=1)
+        assert lock.acquire() is True
+        time.sleep(2)
+        assert lock.renew() is False
+
+    def test_renew_owner_collision(self, valkey_client: valkey.Valkey) -> None:
+        lock1 = sherlock.ValkeyLock("test_lock", client=valkey_client, expire=1)
+        lock2 = sherlock.ValkeyLock("test_lock", client=valkey_client)
+        assert lock1.acquire() is True
+        time.sleep(2)
+        assert lock2.acquire() is True
+        assert lock1.renew() is False
+
+    def test_renew_before_acquire(self, valkey_client: valkey.Valkey) -> None:
+        lock = sherlock.ValkeyLock("test_lock", client=valkey_client, expire=1)
         with pytest.raises(
             sherlock.LockException, match=r"Lock was not set by this process\."
         ):

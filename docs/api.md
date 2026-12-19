@@ -24,6 +24,8 @@
 
 ::: sherlock.RedisLock
 
+::: sherlock.ValkeyLock
+
 ::: sherlock.MCLock
 
 ::: sherlock.KubernetesLock

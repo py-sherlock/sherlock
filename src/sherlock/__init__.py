@@ -17,6 +17,7 @@ from .lock import (
     LockTimeoutException,
     MCLock,
     RedisLock,
+    ValkeyLock,
 )
 
 try:
@@ -33,6 +34,7 @@ __all__ = [
     "LockTimeoutException",
     "MCLock",
     "RedisLock",
+    "ValkeyLock",
     "__version__",
     "backends",
     "configure",
@@ -63,6 +65,22 @@ def _discover_builtin_backends() -> list[BackendSpec]:
                 "library": "redis",
                 "client_class": redis.Redis,
                 "lock_class": "RedisLock",
+                "default_args": (),
+                "default_kwargs": {},
+            }
+        )
+    except ImportError:
+        pass
+
+    try:
+        import valkey
+
+        discovered.append(
+            {
+                "name": "VALKEY",
+                "library": "valkey",
+                "client_class": valkey.Valkey,
+                "lock_class": "ValkeyLock",
                 "default_args": (),
                 "default_kwargs": {},
             }
@@ -120,6 +138,7 @@ class _Backends:
     """Registry of available lock backends."""
 
     REDIS: BackendSpec
+    VALKEY: BackendSpec
     MEMCACHED: BackendSpec
     KUBERNETES: BackendSpec
     FILE: BackendSpec

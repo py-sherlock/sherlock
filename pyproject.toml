@@ -11,7 +11,7 @@ maintainers = [
     { name = "Vaidik Kapoor", email = "kapoor.vaidik@gmail.com" },
     { name = "Judah Rand", email = "17158624+judahrand@users.noreply.github.com" },
 ]
-keywords = ["locking", "distributed-lock", "mutex", "redis", "memcached", "kubernetes", "filelock"]
+keywords = ["locking", "distributed-lock", "mutex", "redis", "valkey", "memcached", "kubernetes", "filelock"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -27,11 +27,12 @@ classifiers = [
 
 [project.optional-dependencies]
 all = [
-    "sherlock[filelock,kubernetes,memcached,redis]",
+    "sherlock[filelock,kubernetes,memcached,redis,valkey]",
 ]
 filelock = ["filelock>=3.12"]
 kubernetes = ["kubernetes>=28.0"]
 redis = ["redis>=5.0"]
+valkey = ["valkey>=6.0"]
 memcached = ["pylibmc>=1.8.0"]
 
 [project.urls]

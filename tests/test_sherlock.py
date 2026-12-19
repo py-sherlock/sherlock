@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 import redis
+import valkey
 
 import sherlock
 from sherlock import _Configuration
@@ -85,6 +86,12 @@ class TestConfiguration:
         with pytest.raises(ValueError, match="not a valid client object"):
             config.client = "random"
 
+    def test_valkey_client_inference(self) -> None:
+        client = valkey.Valkey()
+        sherlock.configure(client=client)
+        assert sherlock._configuration.backend == sherlock.backends.VALKEY
+        assert sherlock._configuration.client is client
+
     def test_memcached_client_inference(self) -> None:
         pylibmc = pytest.importorskip("pylibmc")
         client = pylibmc.Client(["localhost"], binary=True)
@@ -154,7 +161,7 @@ class TestBackends:
     def test_discovery_works_without_optional_extras(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        for mod in ("redis", "pylibmc", "kubernetes", "kubernetes.client"):
+        for mod in ("redis", "valkey", "pylibmc", "kubernetes", "kubernetes.client"):
             monkeypatch.setitem(sys.modules, mod, None)
         discovered = sherlock._discover_builtin_backends()
         assert [b["name"] for b in discovered] == ["FILE"]
