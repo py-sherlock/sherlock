@@ -1,57 +1,38 @@
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
+*$py.class
 
 # C extensions
 *.so
 
+# Virtual environments
+.venv/
+venv/
+
 # Distribution / packaging
-bin/
 build/
-develop-eggs/
 dist/
-eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
 *.egg-info/
-.installed.cfg
 *.egg
 
-# Installer logs
-pip-log.txt
-pip-delete-this-directory.txt
-
-# Unit test / coverage reports
+# Testing & coverage
 .tox/
+.pytest_cache/
 .coverage
-.cache
-nosetests.xml
+.coverage.*
 coverage.xml
+htmlcov/
 
-# Translations
-*.mo
+# Linters & typecheckers
+.mypy_cache/
+.ruff_cache/
 
-# Mr Developer
-.mr.developer.cfg
-.project
-.pydevproject
-
-# Rope
-.ropeproject
-
-# Django stuff:
-*.log
-*.pot
-
-# Sphinx documentation
+# Documentation
 docs/_build/
-
-# Custom
-dump.rdb
-docs/source/_build
+docs/source/_build/
+site/
 
 # Project specific
+dump.rdb
 kubeconfig.yaml

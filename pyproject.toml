@@ -3,24 +3,25 @@ name = "sherlock"
 version = "0.4.1"
 description = "Distributed inter-process locks with a choice of backend"
 authors = [{ name = "Vaidik Kapoor", email = "kapoor.vaidik@gmail.com" }]
-requires-python = ">=3.10,<4"
+requires-python = ">=3.11"
 readme = "README.rst"
 license = "MIT"
+license-files = ["LICENSE*"]
 maintainers = [
     { name = "Vaidik Kapoor", email = "kapoor.vaidik@gmail.com" },
     { name = "Judah Rand", email = "17158624+judahrand@users.noreply.github.com" },
 ]
-keywords = ["locking"]
+keywords = ["locking", "distributed-lock", "mutex", "redis", "memcached", "kubernetes", "filelock"]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
-    "License :: OSI Approved :: MIT License",
-    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
 ]
 
 [project.optional-dependencies]
@@ -39,6 +40,9 @@ memcached = ["pylibmc>=1.6.1,<2"]
 [project.urls]
 Homepage = "https://github.com/py-sherlock/sherlock"
 Repository = "https://github.com/py-sherlock/sherlock"
+Documentation = "https://py-sherlock.github.io/sherlock/"
+Changelog = "https://github.com/py-sherlock/sherlock/blob/master/CHANGELOG.md"
+Issues = "https://github.com/py-sherlock/sherlock/issues"
 
 [dependency-groups]
 dev = [
@@ -56,8 +60,6 @@ dev = [
     "types-filelock>=3.2.7",
     "types-redis>=4.3.21",
 ]
-
-[tool.uv]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sherlock"]
