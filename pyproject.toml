@@ -34,7 +34,6 @@ all = [
 filelock = ["filelock>=3.7.1,<4"]
 kubernetes = ["kubernetes>=24.2.0,<25"]
 redis = ["redis>=4.3.4,<5"]
-etcd = ["python-etcd>=0.4.5,<0.5"]
 memcached = ["pylibmc>=1.6.1,<2"]
 
 [project.urls]

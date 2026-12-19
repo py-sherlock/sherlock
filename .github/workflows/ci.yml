@@ -58,7 +58,6 @@ jobs:
 
     env:
       REDIS_HOST: 127.0.0.1
-      ETCD_HOST: 127.0.0.1
       MEMCACHED_HOST: 127.0.0.1
 
     steps:

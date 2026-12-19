@@ -9,9 +9,9 @@ import unittest
 from importlib import reload
 from unittest.mock import Mock, patch
 
-import etcd
 import kubernetes.client
 import kubernetes.client.exceptions
+import redis
 
 import sherlock
 
@@ -23,7 +23,7 @@ class TestBaseLock(unittest.TestCase):
         self.assertEqual(lock.namespace, "new_namespace")
 
     def test_init_does_not_use_global_default_for_client_obj(self):
-        client_obj = etcd.Client()
+        client_obj = redis.StrictRedis()
         sherlock.configure(client=client_obj)
         lock = sherlock.lock.BaseLock("lockname")
         self.assertNotEqual(lock.client, client_obj)
@@ -100,9 +100,9 @@ class TestLock(unittest.TestCase):
         self.assertRaises(sherlock.lock.LockException, lock.locked)
 
     def test_lock_creates_proxy_when_backend_is_set(self):
-        sherlock._configuration.backend = sherlock.backends.ETCD
+        sherlock._configuration.backend = sherlock.backends.REDIS
         lock = sherlock.lock.Lock("")
-        self.assertTrue(isinstance(lock._lock_proxy, sherlock.lock.EtcdLock))
+        self.assertTrue(isinstance(lock._lock_proxy, sherlock.lock.RedisLock))
 
     def test_lock_uses_proxys_methods(self):
         sherlock.lock.RedisLock._acquire = Mock(return_value=True)
@@ -122,7 +122,7 @@ class TestLock(unittest.TestCase):
         self.assertTrue(sherlock.lock.RedisLock.locked.called)
 
     def test_lock_sets_client_object_on_lock_proxy_when_globally_configured(self):
-        client = etcd.Client(host="8.8.8.8")
+        client = redis.StrictRedis(host="8.8.8.8")
         sherlock.configure(client=client)
         lock = sherlock.lock.Lock("lock")
         self.assertEqual(lock._lock_proxy.client, client)
@@ -146,26 +146,6 @@ class TestRedisLock(unittest.TestCase):
         sherlock.configure(namespace="global_namespace")
         lock = sherlock.lock.RedisLock(name)
         self.assertEqual(lock._key_name, "global_namespace_%s" % name)
-
-
-class TestEtcdLock(unittest.TestCase):
-    def setUp(self):
-        reload(sherlock)
-        reload(sherlock.lock)
-
-    def test_valid_key_names_are_generated_when_namespace_not_set(self):
-        name = "lock"
-        lock = sherlock.lock.EtcdLock(name)
-        self.assertEqual(lock._key_name, "/" + name)
-
-    def test_valid_key_names_are_generated_when_namespace_is_set(self):
-        name = "lock"
-        lock = sherlock.lock.EtcdLock(name, namespace="local_namespace")
-        self.assertEqual(lock._key_name, "/local_namespace/%s" % name)
-
-        sherlock.configure(namespace="global_namespace")
-        lock = sherlock.lock.EtcdLock(name)
-        self.assertEqual(lock._key_name, "/global_namespace/%s" % name)
 
 
 class TestMCLock(unittest.TestCase):
