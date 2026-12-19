@@ -1,482 +1,340 @@
-"""
-    Tests for all sorts of locks.
-"""
+"""Unit tests for lock implementations."""
+
+from __future__ import annotations
 
 import datetime
+import json
 import pathlib
-import tempfile
-import unittest
-from importlib import reload
+import sys
+import time
 from unittest.mock import Mock, patch
 
 import kubernetes.client
 import kubernetes.client.exceptions
+import pytest
 import redis
 
 import sherlock
 
 
-class TestBaseLock(unittest.TestCase):
-    def test_init_uses_global_defaults(self):
+class TestBaseLock:
+    def test_init_uses_global_defaults(self) -> None:
         sherlock.configure(namespace="new_namespace")
-        lock = sherlock.lock.BaseLock("lockname")
-        self.assertEqual(lock.namespace, "new_namespace")
+        lock = sherlock.BaseLock("lockname")
+        assert lock.namespace == "new_namespace"
 
-    def test_init_does_not_use_global_default_for_client_obj(self):
-        client_obj = redis.StrictRedis()
+    def test_init_does_not_use_global_default_for_client_obj(self) -> None:
+        client_obj = redis.Redis()
         sherlock.configure(client=client_obj)
-        lock = sherlock.lock.BaseLock("lockname")
-        self.assertNotEqual(lock.client, client_obj)
+        lock = sherlock.BaseLock("lockname")
+        assert lock.client is None
 
-    def test__locked_raises_not_implemented_error(self):
-        def _test():
-            sherlock.lock.BaseLock("")._locked
+    def test_abstract_methods_raise_not_implemented(self) -> None:
+        lock = sherlock.BaseLock("lock")
+        with pytest.raises(NotImplementedError):
+            _ = lock._locked
+        with pytest.raises(NotImplementedError):
+            lock.locked()
+        with pytest.raises(NotImplementedError):
+            lock._acquire()
+        with pytest.raises(NotImplementedError):
+            lock.acquire()
+        with pytest.raises(NotImplementedError):
+            lock._release()
+        with pytest.raises(NotImplementedError):
+            lock.release()
+        with pytest.raises(NotImplementedError):
+            lock._renew()
+        with pytest.raises(NotImplementedError):
+            lock.renew()
 
-        self.assertRaises(NotImplementedError, _test)
+    def test_acquire_blocking_and_non_blocking(self) -> None:
+        lock = sherlock.BaseLock("123")
+        lock._acquire = Mock(return_value=True)  # type: ignore[method-assign]
+        assert lock.acquire(blocking=True) is True
+        assert lock.acquire(blocking=False) is True
 
-    def test_locked_raises_not_implemented_error(self):
-        self.assertRaises(NotImplementedError, sherlock.lock.BaseLock("").locked)
-
-    def test__acquire_raises_not_implemented_error(self):
-        self.assertRaises(NotImplementedError, sherlock.lock.BaseLock("")._acquire)
-
-    def test_acquire_raises_not_implemented_error(self):
-        self.assertRaises(NotImplementedError, sherlock.lock.BaseLock("").acquire)
-
-    def test__release_raises_not_implemented_error(self):
-        self.assertRaises(NotImplementedError, sherlock.lock.BaseLock("")._release)
-
-    def test_release_raises_not_implemented_error(self):
-        self.assertRaises(NotImplementedError, sherlock.lock.BaseLock("").release)
-
-    def test_acquire_acquires_blocking_lock(self):
-        lock = sherlock.lock.BaseLock("")
-        lock._acquire = Mock(return_value=True)
-        self.assertTrue(lock.acquire())
-
-    def test_acquire_acquires_non_blocking_lock(self):
-        lock = sherlock.lock.BaseLock("123")
-        lock._acquire = Mock(return_value=True)
-        self.assertTrue(lock.acquire())
-
-    def test_acquire_obeys_timeout(self):
-        lock = sherlock.lock.BaseLock("123", timeout=1)
-        lock._acquire = Mock(return_value=False)
-        self.assertRaises(sherlock.LockTimeoutException, lock.acquire)
-
-    def test_acquire_obeys_retry_interval(self):
-        lock = sherlock.lock.BaseLock("123", timeout=0.5, retry_interval=0.1)
-        lock._acquire = Mock(return_value=False)
+    def test_acquire_obeys_timeout_and_retry_interval(self) -> None:
+        lock = sherlock.BaseLock("123", timeout=0.5, retry_interval=0.1)
+        lock._acquire = Mock(return_value=False)  # type: ignore[method-assign]
         now = [0.0]
 
-        def fake_monotonic():
+        def fake_monotonic() -> float:
             return now[0]
 
-        def fake_sleep(seconds):
+        def fake_sleep(seconds: float) -> None:
             now[0] += seconds
 
         with (
             patch("sherlock.lock.time.monotonic", side_effect=fake_monotonic),
             patch("sherlock.lock.time.sleep", side_effect=fake_sleep) as mock_sleep,
+            pytest.raises(sherlock.LockTimeoutException),
         ):
-            self.assertRaises(sherlock.LockTimeoutException, lock.acquire)
+            lock.acquire()
 
-        self.assertEqual(lock._acquire.call_count, 6)
-        self.assertEqual(mock_sleep.call_count, 5)
+        assert lock._acquire.call_count == 6
+        assert mock_sleep.call_count == 5
 
-    def test_acquire_with_zero_timeout_tries_once(self):
-        lock = sherlock.lock.BaseLock("123", timeout=0, retry_interval=0.1)
-        lock._acquire = Mock(return_value=False)
-        self.assertRaises(sherlock.LockTimeoutException, lock.acquire)
-        self.assertEqual(lock._acquire.call_count, 1)
+    def test_acquire_with_zero_timeout_tries_once(self) -> None:
+        lock = sherlock.BaseLock("123", timeout=0, retry_interval=0.1)
+        lock._acquire = Mock(return_value=False)  # type: ignore[method-assign]
+        with pytest.raises(sherlock.LockTimeoutException):
+            lock.acquire()
+        assert lock._acquire.call_count == 1
 
-    def test_deleting_lock_object_releases_the_lock(self):
-        lock = sherlock.lock.BaseLock("123")
+    def test_context_manager_acquires_and_releases(self) -> None:
+        lock = sherlock.BaseLock("123")
+        lock._acquire = Mock(return_value=True)  # type: ignore[method-assign]
+        lock._release = Mock()  # type: ignore[method-assign]
+
+        with lock as acquired:
+            assert acquired is lock
+            assert lock._acquire.called
+
+        assert lock._release.called
+
+    def test_deleting_lock_object_releases_lock(self) -> None:
+        lock = sherlock.BaseLock("123")
         release_func = Mock()
-        lock.release = release_func
+        lock.release = release_func  # type: ignore[method-assign]
         del lock
-        self.assertTrue(release_func.called)
+        assert release_func.called
 
 
-class TestLock(unittest.TestCase):
-    def setUp(self):
-        reload(sherlock)
-        reload(sherlock.lock)
+class TestLock:
+    def test_lock_rejects_custom_client(self) -> None:
+        with pytest.raises(TypeError, match="custom client"):
+            sherlock.Lock("name", client=None)
 
-    def test_lock_does_not_accept_custom_client_object(self):
-        self.assertRaises(TypeError, sherlock.lock.Lock, client=None)
+    def test_lock_without_configured_backend_raises(self) -> None:
+        lock = sherlock.Lock("name")
+        assert lock._lock_proxy is None
 
-    def test_lock_does_not_create_proxy_when_backend_is_not_set(self):
-        sherlock._configuration._backend = None
-        sherlock._configuration._client = None
-        lock = sherlock.lock.Lock("")
-        self.assertEqual(lock._lock_proxy, None)
+        with pytest.raises(sherlock.LockException):
+            lock.acquire()
+        with pytest.raises(sherlock.LockException):
+            lock.release()
+        with pytest.raises(sherlock.LockException):
+            lock.renew()
+        with pytest.raises(sherlock.LockException):
+            lock.locked()
 
-        self.assertRaises(sherlock.lock.LockException, lock.acquire)
-        self.assertRaises(sherlock.lock.LockException, lock.release)
-        self.assertRaises(sherlock.lock.LockException, lock.locked)
+    def test_lock_creates_proxy_for_configured_backend(self) -> None:
+        sherlock.configure(backend=sherlock.backends.REDIS)
+        lock = sherlock.Lock("name")
+        assert isinstance(lock._lock_proxy, sherlock.RedisLock)
 
-    def test_lock_creates_proxy_when_backend_is_set(self):
-        sherlock._configuration.backend = sherlock.backends.REDIS
-        lock = sherlock.lock.Lock("")
-        self.assertTrue(isinstance(lock._lock_proxy, sherlock.lock.RedisLock))
+    def test_lock_delegates_to_proxy(self) -> None:
+        sherlock.configure(backend=sherlock.backends.REDIS)
+        lock = sherlock.Lock("name")
+        proxy = Mock(spec=sherlock.RedisLock)
+        proxy.acquire.return_value = True
+        proxy.renew.return_value = True
+        proxy.locked.return_value = False
+        lock._lock_proxy = proxy
 
-    def test_lock_uses_proxys_methods(self):
-        sherlock.lock.RedisLock._acquire = Mock(return_value=True)
-        sherlock.lock.RedisLock._release = Mock()
-        sherlock.lock.RedisLock.locked = Mock(return_value=False)
+        assert lock.acquire() is True
+        proxy.acquire.assert_called_once_with(False)
 
-        sherlock._configuration.backend = sherlock.backends.REDIS
-        lock = sherlock.lock.Lock("")
+        assert lock.renew() is True
+        proxy.renew.assert_called_once()
 
-        lock.acquire()
-        self.assertTrue(sherlock.lock.RedisLock._acquire.called)
+        assert lock.locked() is False
+        proxy.locked.assert_called_once()
 
         lock.release()
-        self.assertTrue(sherlock.lock.RedisLock._release.called)
+        proxy.release.assert_called_once()
 
-        lock.locked()
-        self.assertTrue(sherlock.lock.RedisLock.locked.called)
-
-    def test_lock_sets_client_object_on_lock_proxy_when_globally_configured(self):
-        client = redis.StrictRedis(host="8.8.8.8")
+    def test_lock_uses_globally_configured_client(self) -> None:
+        client = redis.Redis(host="8.8.8.8")
         sherlock.configure(client=client)
-        lock = sherlock.lock.Lock("lock")
-        self.assertEqual(lock._lock_proxy.client, client)
+        lock = sherlock.Lock("lock")
+        assert lock._lock_proxy is not None
+        assert lock._lock_proxy.client is client
 
 
-class TestRedisLock(unittest.TestCase):
-    def setUp(self):
-        reload(sherlock)
-        reload(sherlock.lock)
+class TestRedisLock:
+    def test_key_names_without_and_with_namespace(self) -> None:
+        lock = sherlock.RedisLock("lock")
+        assert lock._key_name == "lock"
 
-    def test_valid_key_names_are_generated_when_namespace_not_set(self):
-        name = "lock"
-        lock = sherlock.lock.RedisLock(name)
-        self.assertEqual(lock._key_name, name)
-
-    def test_valid_key_names_are_generated_when_namespace_is_set(self):
-        name = "lock"
-        lock = sherlock.lock.RedisLock(name, namespace="local_namespace")
-        self.assertEqual(lock._key_name, "local_namespace_%s" % name)
+        lock = sherlock.RedisLock("lock", namespace="local_namespace")
+        assert lock._key_name == "local_namespace_lock"
 
         sherlock.configure(namespace="global_namespace")
-        lock = sherlock.lock.RedisLock(name)
-        self.assertEqual(lock._key_name, "global_namespace_%s" % name)
+        lock = sherlock.RedisLock("lock")
+        assert lock._key_name == "global_namespace_lock"
 
-    def test_renew_with_no_expire_passes_sentinel(self):
+    def test_renew_with_no_expire_passes_sentinel(self) -> None:
         client = Mock()
         renew_script = Mock(return_value=1)
         client.register_script.return_value = renew_script
-        lock = sherlock.lock.RedisLock("lock", client=client, expire=None)
+        lock = sherlock.RedisLock("lock", client=client, expire=None)
         lock._owner = "owner-id"
 
-        self.assertTrue(lock.renew())
+        assert lock.renew() is True
         renew_script.assert_called_once_with(keys=["lock"], args=["owner-id", -1])
 
 
-class TestMCLock(unittest.TestCase):
-    def setUp(self):
-        reload(sherlock)
-        reload(sherlock.lock)
+class TestMCLock:
+    def test_key_names_without_and_with_namespace(self) -> None:
+        pytest.importorskip("pylibmc")
+        lock = sherlock.MCLock("lock")
+        assert lock._key_name == "lock"
 
-    def test_valid_key_names_are_generated_when_namespace_not_set(self):
-        name = "lock"
-        lock = sherlock.lock.MCLock(name)
-        self.assertEqual(lock._key_name, name)
-
-    def test_valid_key_names_are_generated_when_namespace_is_set(self):
-        name = "lock"
-        lock = sherlock.lock.MCLock(name, namespace="local_namespace")
-        self.assertEqual(lock._key_name, "local_namespace_%s" % name)
+        lock = sherlock.MCLock("lock", namespace="local_namespace")
+        assert lock._key_name == "local_namespace_lock"
 
         sherlock.configure(namespace="global_namespace")
-        lock = sherlock.lock.MCLock(name)
-        self.assertEqual(lock._key_name, "global_namespace_%s" % name)
+        lock = sherlock.MCLock("lock")
+        assert lock._key_name == "global_namespace_lock"
+
+    def test_acquire_release_and_renew(self) -> None:
+        pytest.importorskip("pylibmc")
+        client = Mock()
+        client.add.return_value = True
+        lock = sherlock.MCLock("lock", client=client, expire=30)
+
+        assert lock.acquire(blocking=False) is True
+        owner = lock._owner
+        assert owner is not None
+        client.add.assert_called_once_with("lock", owner, 30)
+
+        # Renew validates owner and updates TTL
+        client.get.return_value = owner
+        assert lock.renew() is True
+        client.set.assert_called_once_with("lock", owner, 30)
+
+        # Release validates owner and deletes
+        client.get.return_value = owner
+        lock.release()
+        client.delete.assert_called_once_with("lock")
+        assert lock._owner is None
+
+    def test_renew_returns_false_when_owned_by_another(self) -> None:
+        pytest.importorskip("pylibmc")
+        client = Mock()
+        lock = sherlock.MCLock("lock", client=client, expire=30)
+        lock._owner = "owner-id"
+        client.get.return_value = "other-owner"
+
+        assert lock.renew() is False
 
 
-class TestKubernetesLock(unittest.TestCase):
-    def setUp(self):
-        reload(sherlock)
-        reload(sherlock.lock)
+class TestKubernetesLock:
+    def test_key_names_without_and_with_namespace(self) -> None:
+        lock = sherlock.KubernetesLock("lock", "default", client=Mock())
+        assert lock._key_name == "lock"
 
-    def test_valid_key_names_are_generated_when_namespace_not_set(self):
-        name = "lock"
-        k8s_namespace = "default"
-        lock = sherlock.lock.KubernetesLock(name, k8s_namespace, client=Mock())
-        self.assertEqual(lock._key_name, name)
-
-    def test_valid_key_names_are_generated_when_namespace_is_set(self):
-        name = "lock"
-        k8s_namespace = "default"
-        lock = sherlock.lock.KubernetesLock(
-            name,
-            k8s_namespace,
-            client=Mock(),
-            namespace="local-namespace",
+        lock = sherlock.KubernetesLock(
+            "lock", "default", client=Mock(), namespace="local-namespace"
         )
-        self.assertEqual(lock._key_name, "local-namespace-%s" % name)
+        assert lock._key_name == "local-namespace-lock"
 
         sherlock.configure(namespace="global-namespace")
-        lock = sherlock.lock.KubernetesLock(name, k8s_namespace, client=Mock())
-        self.assertEqual(lock._key_name, "global-namespace-%s" % name)
+        lock = sherlock.KubernetesLock("lock", "default", client=Mock())
+        assert lock._key_name == "global-namespace-lock"
 
-    def test_exception_raised_when_invalid_names_set(self):
-        test_cases = [
-            (
-                "lock_name",
-                "my-k8s-namespace",
-                "my-namespace",
-                "lock_name must conform to RFC1123's definition of a DNS label for KubernetesLock",  # noqa: disable=501
-            ),
-            (
-                "lock-name",
-                "my_k8s_namespace",
-                "my-namespace",
-                "k8s_namespace must conform to RFC1123's definition of a DNS label for KubernetesLock",  # noqa: disable=501
-            ),
-            (
-                "lock-name",
-                "my-k8s-namespace",
-                "my_namespace",
-                "namespace must conform to RFC1123's definition of a DNS label for KubernetesLock",  # noqa: disable=501
-            ),
-        ]
-        for lock_name, k8s_namespace, namespace, err_msg in test_cases:
-            with self.assertRaises(ValueError) as cm:
-                sherlock.lock.KubernetesLock(
-                    lock_name,
-                    k8s_namespace,
-                    client=Mock(),
-                    namespace=namespace,
-                )
-            self.assertEqual(cm.exception.args[0], err_msg)
+    @pytest.mark.parametrize(
+        ("lock_name", "k8s_namespace", "namespace", "bad_field"),
+        [
+            ("lock_name", "my-k8s-namespace", "my-namespace", "lock_name"),
+            ("lock-name", "my_k8s_namespace", "my-namespace", "k8s_namespace"),
+            ("lock-name", "my-k8s-namespace", "my_namespace", "namespace"),
+        ],
+    )
+    def test_invalid_rfc1123_names_raise_value_error(
+        self,
+        lock_name: str,
+        k8s_namespace: str,
+        namespace: str,
+        bad_field: str,
+    ) -> None:
+        expected = (
+            f"{bad_field} must conform to RFC1123's definition of a DNS label "
+            "for KubernetesLock"
+        )
+        with pytest.raises(ValueError, match=expected):
+            sherlock.KubernetesLock(
+                lock_name, k8s_namespace, client=Mock(), namespace=namespace
+            )
 
-            sherlock.configure(namespace=namespace)
-            with self.assertRaises(ValueError) as cm:
-                sherlock.lock.KubernetesLock(
-                    lock_name,
-                    k8s_namespace,
-                    client=Mock(),
-                    namespace=namespace,
-                )
-            self.assertEqual(cm.exception.args[0], err_msg)
-
-    @patch("kubernetes.client.CoordinationV1Api")
-    def test_acquire_create_race_condition(self, mock_client):
-        name = "lock"
-        k8s_namespace = "default"
-
-        # Mock the client to reproduce the scenario where the Lease
-        # does not exist when read but does when created.
-        mock_client.read_namespaced_lease.side_effect = (
+    def test_acquire_create_race_condition(self) -> None:
+        client = Mock()
+        client.read_namespaced_lease.side_effect = (
             kubernetes.client.exceptions.ApiException(reason="Not Found")
         )
-        mock_client.create_namespaced_lease.side_effect = (
+        client.create_namespaced_lease.side_effect = (
             kubernetes.client.exceptions.ApiException(reason="Conflict")
         )
-        lock = sherlock.lock.KubernetesLock(
-            name,
-            k8s_namespace,
-            client=mock_client,
-        )
-        self.assertFalse(lock._acquire())
+        lock = sherlock.KubernetesLock("lock", "default", client=client)
+        assert lock._acquire() is False
 
-    @patch("kubernetes.client.CoordinationV1Api")
-    def test_acquire_create_failed(self, mock_client):
-        name = "lock"
-        k8s_namespace = "default"
-
-        # Mock the client to reproduce the scenario where the Lease
-        # does not exist and we fail to create it for some other reason.
-        mock_client.read_namespaced_lease.side_effect = (
+    def test_acquire_create_failed(self) -> None:
+        client = Mock()
+        client.read_namespaced_lease.side_effect = (
             kubernetes.client.exceptions.ApiException(reason="Not Found")
         )
-        mock_client.create_namespaced_lease.side_effect = (
-            kubernetes.client.exceptions.ApiException(reason="Not Conflict")
+        client.create_namespaced_lease.side_effect = (
+            kubernetes.client.exceptions.ApiException(reason="Forbidden")
         )
-        lock = sherlock.lock.KubernetesLock(
-            name,
-            k8s_namespace,
-            client=mock_client,
-        )
-        self.assertRaisesRegex(
-            sherlock.lock.LockException,
-            "Failed to create Lock.",
-            lock._acquire,
-        )
+        lock = sherlock.KubernetesLock("lock", "default", client=client)
+        with pytest.raises(sherlock.LockException, match=r"Failed to create Lock\."):
+            lock._acquire()
 
-    @patch("kubernetes.client.CoordinationV1Api")
-    def test_acquire_get_failed(self, mock_client):
-        name = "lock"
-        k8s_namespace = "default"
-
-        # Mock the client to reproduce the scenario where we fail to read the Lease
-        # for some other reason other than it doesn't exist.
-        mock_client.read_namespaced_lease.side_effect = (
+    def test_acquire_get_failed(self) -> None:
+        client = Mock()
+        client.read_namespaced_lease.side_effect = (
             kubernetes.client.exceptions.ApiException(reason="Unexpected")
         )
-        lock = sherlock.lock.KubernetesLock(
-            name,
-            k8s_namespace,
-            client=mock_client,
-        )
-        self.assertRaisesRegex(
-            sherlock.lock.LockException,
-            "Failed to read Lock.",
-            lock._acquire,
-        )
+        lock = sherlock.KubernetesLock("lock", "default", client=client)
+        with pytest.raises(sherlock.LockException, match=r"Failed to read Lock\."):
+            lock._acquire()
 
-    @patch("kubernetes.client.CoordinationV1Api")
-    def test_acquire_replaced_race_condition(self, mock_client):
-        name = "lock"
-        k8s_namespace = "default"
-
-        lock = sherlock.lock.KubernetesLock(
-            name,
-            k8s_namespace,
-            client=mock_client,
-        )
-
-        now = lock._now() - datetime.timedelta(seconds=10)
-        lease = kubernetes.client.V1Lease(
-            metadata=kubernetes.client.V1ObjectMeta(name=name, namespace=k8s_namespace),
+    def test_acquire_replace_race_condition(self) -> None:
+        client = Mock()
+        lock = sherlock.KubernetesLock("lock", "default", client=client)
+        expired_time = lock._now() - datetime.timedelta(seconds=10)
+        client.read_namespaced_lease.return_value = kubernetes.client.V1Lease(
+            metadata=kubernetes.client.V1ObjectMeta(name="lock", namespace="default"),
             spec=kubernetes.client.V1LeaseSpec(
-                acquire_time=now,
+                acquire_time=expired_time,
                 holder_identity="test-identity",
                 lease_duration_seconds=1,
-                renew_time=now,
+                renew_time=expired_time,
             ),
         )
-
-        # Mock the client to reproduce the scenario where we try to acquire
-        # the Lock but someone beats us to it.
-        mock_client.read_namespaced_lease.return_value = lease
-        mock_client.replace_namespaced_lease.side_effect = (
+        client.replace_namespaced_lease.side_effect = (
             kubernetes.client.exceptions.ApiException(reason="Conflict")
         )
+        assert lock._acquire() is False
 
-        self.assertFalse(lock._acquire())
-
-    @patch("kubernetes.client.CoordinationV1Api")
-    def test_acquire_replaced_failed(self, mock_client):
-        name = "lock"
-        k8s_namespace = "default"
-
-        lock = sherlock.lock.KubernetesLock(
-            name,
-            k8s_namespace,
-            client=mock_client,
-        )
-
-        now = lock._now() - datetime.timedelta(seconds=10)
-        lease = kubernetes.client.V1Lease(
-            metadata=kubernetes.client.V1ObjectMeta(name=name, namespace=k8s_namespace),
+    def test_acquire_replace_failed(self) -> None:
+        client = Mock()
+        lock = sherlock.KubernetesLock("lock", "default", client=client)
+        expired_time = lock._now() - datetime.timedelta(seconds=10)
+        client.read_namespaced_lease.return_value = kubernetes.client.V1Lease(
+            metadata=kubernetes.client.V1ObjectMeta(name="lock", namespace="default"),
             spec=kubernetes.client.V1LeaseSpec(
-                acquire_time=now,
+                acquire_time=expired_time,
                 holder_identity="test-identity",
                 lease_duration_seconds=1,
-                renew_time=now,
+                renew_time=expired_time,
             ),
         )
-
-        # Mock the client to reproduce the scenario where we try to acquire
-        # the Lock but fail to replace the Lease for an unexpected reason.
-        mock_client.read_namespaced_lease.return_value = lease
-        mock_client.replace_namespaced_lease.side_effect = (
+        client.replace_namespaced_lease.side_effect = (
             kubernetes.client.exceptions.ApiException(reason="Unexpected")
         )
+        with pytest.raises(sherlock.LockException, match=r"Failed to update Lock\."):
+            lock._acquire()
 
-        self.assertRaisesRegex(
-            sherlock.lock.LockException,
-            "Failed to update Lock.",
-            lock._acquire,
-        )
-
-    @patch("kubernetes.client.CoordinationV1Api")
-    def test_release_delete_race_condition(self, mock_client):
-        name = "lock"
-        k8s_namespace = "default"
-
-        lock = sherlock.lock.KubernetesLock(
-            name,
-            k8s_namespace,
-            client=mock_client,
-        )
+    def test_release_delete_race_condition(self) -> None:
+        client = Mock()
+        lock = sherlock.KubernetesLock("lock", "default", client=client)
         lock._owner = "test-identity"
-
-        now = lock._now() - datetime.timedelta(seconds=10)
-        lease = kubernetes.client.V1Lease(
-            metadata=kubernetes.client.V1ObjectMeta(name=name, namespace=k8s_namespace),
-            spec=kubernetes.client.V1LeaseSpec(
-                acquire_time=now,
-                holder_identity=lock._owner,
-                lease_duration_seconds=1,
-                renew_time=now,
-            ),
-        )
-
-        # Mock the client to reproduce the scenario where we try to release
-        # the Lock but someone acquires it before we get a chance.
-        mock_client.read_namespaced_lease.return_value = lease
-        mock_client.delete_namespaced_lease.side_effect = (
-            kubernetes.client.exceptions.ApiException(reason="Not Found")
-        )
-
-        # This should return without issue.
-        self.assertIsNone(lock.release())
-
-    @patch("kubernetes.client.CoordinationV1Api")
-    def test_release_delete_failed(self, mock_client):
-        name = "lock"
-        k8s_namespace = "default"
-
-        lock = sherlock.lock.KubernetesLock(
-            name,
-            k8s_namespace,
-            client=mock_client,
-        )
-        lock._owner = "test-identity"
-
-        now = lock._now() - datetime.timedelta(seconds=10)
-        lease = kubernetes.client.V1Lease(
-            metadata=kubernetes.client.V1ObjectMeta(name=name, namespace=k8s_namespace),
-            spec=kubernetes.client.V1LeaseSpec(
-                acquire_time=now,
-                holder_identity=lock._owner,
-                lease_duration_seconds=1,
-                renew_time=now,
-            ),
-        )
-
-        # Mock the client to reproduce the scenario where we try to release
-        # the Lock but fail to delete the Lease for an unexpected reason.
-        mock_client.read_namespaced_lease.return_value = lease
-        mock_client.delete_namespaced_lease.side_effect = (
-            kubernetes.client.exceptions.ApiException(reason="Unexpected")
-        )
-
-        self.assertRaisesRegex(
-            sherlock.lock.LockException,
-            "Failed to release Lock.",
-            lock.release,
-        )
-
-    @patch("kubernetes.client.CoordinationV1Api")
-    def test_renew_replace_conflict_returns_false(self, mock_client):
-        name = "lock"
-        k8s_namespace = "default"
-
-        lock = sherlock.lock.KubernetesLock(
-            name,
-            k8s_namespace,
-            client=mock_client,
-        )
-        lock._owner = "test-identity"
-
         now = lock._now()
-        lease = kubernetes.client.V1Lease(
-            metadata=kubernetes.client.V1ObjectMeta(name=name, namespace=k8s_namespace),
+        client.read_namespaced_lease.return_value = kubernetes.client.V1Lease(
+            metadata=kubernetes.client.V1ObjectMeta(name="lock", namespace="default"),
             spec=kubernetes.client.V1LeaseSpec(
                 acquire_time=now,
                 holder_identity=lock._owner,
@@ -484,48 +342,169 @@ class TestKubernetesLock(unittest.TestCase):
                 renew_time=now,
             ),
         )
-        mock_client.read_namespaced_lease.return_value = lease
-        mock_client.replace_namespaced_lease.side_effect = (
+        client.delete_namespaced_lease.side_effect = (
+            kubernetes.client.exceptions.ApiException(reason="Not Found")
+        )
+        lock.release()
+        assert lock._owner is None
+
+    def test_release_delete_failed(self) -> None:
+        client = Mock()
+        lock = sherlock.KubernetesLock("lock", "default", client=client)
+        lock._owner = "test-identity"
+        now = lock._now()
+        client.read_namespaced_lease.return_value = kubernetes.client.V1Lease(
+            metadata=kubernetes.client.V1ObjectMeta(name="lock", namespace="default"),
+            spec=kubernetes.client.V1LeaseSpec(
+                acquire_time=now,
+                holder_identity=lock._owner,
+                lease_duration_seconds=60,
+                renew_time=now,
+            ),
+        )
+        client.delete_namespaced_lease.side_effect = (
+            kubernetes.client.exceptions.ApiException(reason="Unexpected")
+        )
+        with pytest.raises(sherlock.LockException, match=r"Failed to release Lock\."):
+            lock.release()
+
+    def test_renew_replace_conflict_returns_false(self) -> None:
+        client = Mock()
+        lock = sherlock.KubernetesLock("lock", "default", client=client)
+        lock._owner = "test-identity"
+        now = lock._now()
+        client.read_namespaced_lease.return_value = kubernetes.client.V1Lease(
+            metadata=kubernetes.client.V1ObjectMeta(name="lock", namespace="default"),
+            spec=kubernetes.client.V1LeaseSpec(
+                acquire_time=now,
+                holder_identity=lock._owner,
+                lease_duration_seconds=60,
+                renew_time=now,
+            ),
+        )
+        client.replace_namespaced_lease.side_effect = (
             kubernetes.client.exceptions.ApiException(reason="Conflict")
         )
+        assert lock.renew() is False
 
-        self.assertFalse(lock.renew())
+
+class TestFileLock:
+    """Unit and filesystem tests for FileLock (no external services required)."""
+
+    def test_key_names_and_dots_preserved(self, tmp_path: pathlib.Path) -> None:
+        lock = sherlock.FileLock("lock", client=tmp_path)
+        assert lock._key_name == "lock"
+
+        lock = sherlock.FileLock("lock", client=tmp_path, namespace="local_ns")
+        assert lock._key_name == "local_ns_lock"
+
+        sherlock.configure(namespace="global_ns")
+        lock = sherlock.FileLock("lock", client=tmp_path)
+        assert lock._key_name == "global_ns_lock"
+
+        lock_a = sherlock.FileLock("svc.a", client=tmp_path)
+        lock_b = sherlock.FileLock("svc.b", client=tmp_path)
+        assert lock_a._data_file != lock_b._data_file
+        assert lock_a._data_file.name == "global_ns_svc.a.json"
+        assert lock_b._data_file.name == "global_ns_svc.b.json"
+
+    def test_acquire_locked_and_release(self, tmp_path: pathlib.Path) -> None:
+        lock = sherlock.FileLock("test-lock", client=tmp_path)
+        assert lock.locked() is False
+        assert lock.acquire(blocking=False) is True
+        assert lock.locked() is True
+
+        data = json.loads((tmp_path / "test-lock.json").read_text())
+        assert data["owner"] == lock._owner
+
+        lock.release()
+        assert lock.locked() is False
+        assert not (tmp_path / "test-lock.json").exists()
+
+    def test_acquire_once_and_release_own_only(self, tmp_path: pathlib.Path) -> None:
+        lock1 = sherlock.FileLock("test-lock", client=tmp_path)
+        lock2 = sherlock.FileLock("test-lock", client=tmp_path)
+        assert lock1.acquire(blocking=False) is True
+        assert lock2.acquire(blocking=False) is False
+
+        with pytest.raises(sherlock.LockException):
+            lock2.release()
+        lock1.release()
+
+    def test_acquire_expiry_and_reacquire(self, tmp_path: pathlib.Path) -> None:
+        lock = sherlock.FileLock("test-lock", client=tmp_path, expire=0.1)
+        assert lock.acquire() is True
+        first_owner = lock._owner
+        time.sleep(0.15)
+        assert lock.locked() is False
+
+        assert lock.acquire() is True
+        assert lock._owner != first_owner
+        lock.release()
+
+    def test_acquire_no_expiry_uses_utc_max(self, tmp_path: pathlib.Path) -> None:
+        lock = sherlock.FileLock("test-lock", client=tmp_path, expire=None)
+        assert lock.acquire() is True
+        data = json.loads((tmp_path / "test-lock.json").read_text())
+        assert (
+            data["expiry_time"]
+            == datetime.datetime.max.replace(tzinfo=datetime.UTC).isoformat()
+        )
+        assert lock.locked() is True
+        lock.release()
+
+    def test_renew_active_expired_and_before_acquire(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        unacquired = sherlock.FileLock("test-lock", client=tmp_path, expire=1)
+        with pytest.raises(
+            sherlock.LockException, match=r"Lock was not set by this process\."
+        ):
+            unacquired.renew()
+
+        lock = sherlock.FileLock("test-lock", client=tmp_path, expire=3600)
+        assert lock.acquire() is True
+        first_expiry = datetime.datetime.fromisoformat(
+            json.loads((tmp_path / "test-lock.json").read_text())["expiry_time"]
+        )
+        time.sleep(0.01)
+        assert lock.renew() is True
+        second_expiry = datetime.datetime.fromisoformat(
+            json.loads((tmp_path / "test-lock.json").read_text())["expiry_time"]
+        )
+        assert second_expiry > first_expiry
+        lock.release()
+
+        short_lock = sherlock.FileLock("short-lock", client=tmp_path, expire=0.1)
+        assert short_lock.acquire() is True
+        time.sleep(0.15)
+        assert short_lock.renew() is False
+
+    def test_deleting_lock_object_releases_file(self, tmp_path: pathlib.Path) -> None:
+        lock = sherlock.FileLock("del-lock", client=tmp_path)
+        assert lock.acquire() is True
+        data_file = lock._data_file
+        assert data_file.exists()
+        del lock
+        assert not data_file.exists()
 
 
-class TestFileLock(unittest.TestCase):
-    def setUp(self):
-        reload(sherlock)
-        reload(sherlock.lock)
-
-    def test_valid_key_names_are_generated_when_namespace_not_set(self):
-        name = "lock"
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            lock = sherlock.lock.FileLock(name, client=pathlib.Path(tmpdir))
-
-        self.assertEqual(lock._key_name, name)
-
-    def test_valid_key_names_are_generated_when_namespace_is_set(self):
-        name = "lock"
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            lock = sherlock.lock.FileLock(
-                name,
-                client=pathlib.Path(tmpdir),
-                namespace="local_namespace",
-            )
-
-        self.assertEqual(lock._key_name, "local_namespace_%s" % name)
-
-        sherlock.configure(namespace="global_namespace")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            lock = sherlock.lock.FileLock(name, client=pathlib.Path(tmpdir))
-        self.assertEqual(lock._key_name, "global_namespace_%s" % name)
-
-    def test_lock_name_with_dots_preserves_full_name(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            lock_a = sherlock.lock.FileLock("svc.a", client=pathlib.Path(tmpdir))
-            lock_b = sherlock.lock.FileLock("svc.b", client=pathlib.Path(tmpdir))
-            self.assertNotEqual(lock_a._data_file, lock_b._data_file)
-            self.assertEqual(lock_a._data_file.name, "svc.a.json")
-            self.assertEqual(lock_b._data_file.name, "svc.b.json")
+@pytest.mark.parametrize(
+    ("lock_cls", "args", "missing_module", "expected_extra"),
+    [
+        (sherlock.RedisLock, ("lock",), "redis", "redis"),
+        (sherlock.MCLock, ("lock",), "pylibmc", "memcached"),
+        (sherlock.KubernetesLock, ("lock", "default"), "kubernetes", "kubernetes"),
+        (sherlock.FileLock, ("lock",), "filelock", "filelock"),
+    ],
+)
+def test_missing_extra_raises_helpful_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+    lock_cls: type[sherlock.BaseLock],
+    args: tuple[str, ...],
+    missing_module: str,
+    expected_extra: str,
+) -> None:
+    monkeypatch.setitem(sys.modules, missing_module, None)
+    with pytest.raises(ImportError, match=expected_extra):
+        lock_cls(*args)

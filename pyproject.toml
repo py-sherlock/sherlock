@@ -42,15 +42,16 @@ Issues = "https://github.com/py-sherlock/sherlock/issues"
 
 [dependency-groups]
 dev = [
-    "black>=22.8.0",
-    "flake8>=5.0.4",
-    "isort>=5.10.1",
-    "mypy>=0.981",
-    "pycodestyle>=2.9.1",
+    { include-group = "lint" },
+    { include-group = "test" },
+]
+lint = [
+    "mypy>=1.14",
+    "ruff>=0.9",
+]
+test = [
     "pytest>=8.0",
     "pytest-cov>=6.0",
-    "types-filelock>=3.2.7",
-    "types-redis>=4.3.21",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -60,9 +61,32 @@ packages = ["src/sherlock"]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
-[tool.isort]
-profile = "black"
-src_paths = ["src", "tests"]
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+    "SIM", # flake8-simplify
+    "RUF", # ruff-specific rules
+    "PT",  # flake8-pytest-style
+]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+
+[[tool.mypy.overrides]]
+module = ["kubernetes.*", "pylibmc.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

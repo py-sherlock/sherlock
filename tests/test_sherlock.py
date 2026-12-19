@@ -1,164 +1,160 @@
-"""
-    Tests for some basic package's root level functionality.
-"""
+"""Unit tests for package-level configuration and backend registry."""
 
-import unittest
-from importlib import reload
+from __future__ import annotations
+
+import pathlib
+import sys
 from unittest.mock import Mock
 
+import pytest
 import redis
 
 import sherlock
 from sherlock import _Configuration
 
 
-class TestConfiguration(unittest.TestCase):
-    def setUp(self):
-        reload(sherlock)
-        self.configure = _Configuration()
+def test_version_is_exposed() -> None:
+    assert isinstance(sherlock.__version__, str)
+    assert sherlock.__version__
 
-    def test_update_settings_raises_error_when_updating_invalid_config(self):
-        # Raises error when trying to update invalid setting
-        self.assertRaises(AttributeError, self.configure.update, invalid_arg="val")
 
-    def test_updates_valid_settings(self):
-        # Updates valid setting
-        self.configure.update(namespace="something")
-        self.assertEqual(self.configure.namespace, "something")
+class TestConfiguration:
+    def test_update_invalid_config_raises_attribute_error(self) -> None:
+        config = _Configuration()
+        with pytest.raises(AttributeError, match="No such configuration"):
+            config.update(invalid_arg="val")
 
-    def test_backend_gets_backend_when_backend_is_not_set(self):
-        # When backend is not set
-        self.assertEqual(self.configure._backend, None)
-        self.assertEqual(self.configure._backend, self.configure.backend)
-        self.assertEqual(self.configure._backend, None)
+    def test_updates_valid_settings(self) -> None:
+        config = _Configuration()
+        config.update(namespace="something", expire=30, timeout=5, retry_interval=0.2)
+        assert config.namespace == "something"
+        assert config.expire == 30
+        assert config.timeout == 5
+        assert config.retry_interval == 0.2
 
-    def test_backend_gets_backend_when_backend_is_set(self):
-        # When backend is set
-        self.configure.backend = sherlock.backends.REDIS
-        self.assertEqual(self.configure._backend, self.configure.backend)
-        self.assertEqual(self.configure._backend, sherlock.backends.REDIS)
+    def test_backend_default_is_none(self) -> None:
+        config = _Configuration()
+        assert config.backend is None
 
-    def test_backend_raises_error_on_setting_invalid_backend(self):
-        def _test():
-            # Set some unexpected value
-            self.configure.backend = 0
+    def test_backend_sets_valid_backend(self) -> None:
+        config = _Configuration()
+        config.backend = sherlock.backends.REDIS
+        assert config.backend == sherlock.backends.REDIS
 
-        self.assertRaises(ValueError, _test)
+    def test_backend_raises_on_invalid_value(self) -> None:
+        config = _Configuration()
+        with pytest.raises(ValueError, match="Invalid backend"):
+            config.backend = 0  # type: ignore[assignment]
 
-    def test_backend_sets_backend_value(self):
-        self.configure.backend = sherlock.backends.REDIS
-        self.assertEqual(self.configure._backend, sherlock.backends.REDIS)
-
-    def test_client_returns_the_set_client_object(self):
+    def test_client_returns_explicitly_set_client(self) -> None:
+        config = _Configuration()
         client = Mock()
-        self.configure._client = client
-        self.assertEqual(self.configure.client, self.configure._client)
-        self.assertEqual(self.configure._client, client)
+        config._client = client
+        assert config.client is client
 
-    def test_client_raises_error_when_backend_is_not_set(self):
-        # Make sure backend is set to None
-        self.assertEqual(self.configure.backend, None)
+    def test_client_raises_when_backend_not_set(self) -> None:
+        config = _Configuration()
+        with pytest.raises(ValueError, match="backend is not configured"):
+            _ = config.client
 
-        def _test():
-            self.configure.client
+    def test_client_creates_default_when_backend_set(self) -> None:
+        config = _Configuration()
+        config.backend = sherlock.backends.REDIS
+        assert isinstance(config.client, redis.Redis)
 
-        self.assertRaises(ValueError, _test)
+    def test_client_validates_type_when_backend_set(self) -> None:
+        config = _Configuration()
+        config.backend = sherlock.backends.REDIS
 
-    def test_client_returns_client_when_not_set_but_backend_is_set(self):
-        self.configure.backend = sherlock.backends.REDIS
-        self.assertTrue(isinstance(self.configure.client, redis.StrictRedis))
+        with pytest.raises(ValueError, match="Only a client of the redis library"):
+            config.client = None
 
-    def test_client_sets_valid_client_obj_only_when_backend_set(self):
-        # When backend is set and client object is invalid
-        self.configure.backend = sherlock.backends.REDIS
+        client = redis.Redis()
+        config.client = client
+        assert config.client is client
 
-        def _test():
-            self.configure.client = None
+    def test_client_infers_backend_when_backend_not_set(self) -> None:
+        config = _Configuration()
+        client = redis.Redis()
+        config.client = client
+        assert config.client is client
+        assert config.backend == sherlock.backends.REDIS
 
-        self.assertRaises(ValueError, _test)
+    def test_client_rejects_unknown_object_when_backend_not_set(self) -> None:
+        config = _Configuration()
+        with pytest.raises(ValueError, match="not a valid client object"):
+            config.client = "random"
 
-        # When backend is set and client object is valid
-        self.configure.client = redis.StrictRedis()
+    def test_memcached_client_inference(self) -> None:
+        pylibmc = pytest.importorskip("pylibmc")
+        client = pylibmc.Client(["localhost"], binary=True)
+        sherlock.configure(client=client)
+        assert sherlock._configuration.backend == sherlock.backends.MEMCACHED
+        assert sherlock._configuration.client is client
 
-    def test_client_sets_valid_client_obj_only_when_backend_not_set(self):
-        # When backend is not set and client library is available and client is
-        # valid
-        self.configure._backend = None
-        self.assertEqual(self.configure.backend, None)
-        client_obj = redis.StrictRedis()
-        self.configure.client = client_obj
-        self.assertEqual(self.configure.client, client_obj)
-        self.assertTrue(isinstance(self.configure.client, redis.StrictRedis))
-
-        # When backend is not set and client library is available and client is
-        # invalid
-        self.configure._backend = None
-        self.configure._client = None
-        self.assertEqual(self.configure.backend, None)
-        client_obj = "Random"
-
-        def _test():
-            self.configure.client = client_obj
-
-        self.assertRaises(ValueError, _test)
-
-        # When backend is not set and client library is available and client is
-        # valid
-        self.configure._backend = None
-        self.configure._client = None
-        self.assertEqual(self.configure.backend, None)
-        client_obj = redis.StrictRedis()
-        self.configure.client = client_obj
+    def test_file_backend_client_inference(self, tmp_path: pathlib.Path) -> None:
+        sherlock.configure(client=tmp_path)
+        assert sherlock._configuration.backend == sherlock.backends.FILE
+        assert sherlock._configuration.client == tmp_path
 
 
-def testConfigure():
-    """
-    Test the library configure function.
-    """
-
+def test_configure_updates_global_configuration() -> None:
     sherlock.configure(namespace="namespace")
     assert sherlock._configuration.namespace == "namespace"
 
 
-class TestBackends(unittest.TestCase):
-    def setUp(self):
-        reload(sherlock)
+class TestBackends:
+    def test_valid_backends_returns_tuple(self) -> None:
+        assert isinstance(sherlock.backends.valid_backends, tuple)
+        assert sherlock.backends.FILE in sherlock.backends.valid_backends
 
-    def test_valid_backends(self):
-        self.assertEqual(
-            sherlock.backends.valid_backends, sherlock.backends._valid_backends
-        )
+    def test_register_raises_when_lock_class_invalid(self) -> None:
+        with pytest.raises(ValueError, match=r"sub-class of sherlock\.lock\.BaseLock"):
+            sherlock.backends.register(
+                "MyLock",
+                object,  # type: ignore[arg-type]
+                "some_lib",
+                object,
+            )
 
-    def test_register_raises_exception_when_lock_class_invalid(self):
-        self.assertRaises(
-            ValueError, sherlock.backends.register, "MyLock", object, "some_lib", object
-        )
-
-    def test_register_registers_custom_backend(self):
-        class MyLock(sherlock.lock.BaseLock):
+    def test_register_custom_backend(self) -> None:
+        class MyLock(sherlock.BaseLock):
             pass
 
-        name = "MyLock"
-        lock_class = MyLock
-        library = "some_lib"
-        client_class = object
-        args = (1, 2, 3)
-        kwargs = dict(somekey="someval")
         sherlock.backends.register(
-            name=name,
-            lock_class=lock_class,
-            library=library,
-            client_class=client_class,
-            default_args=args,
-            default_kwargs=kwargs,
+            name="MY_BACKEND",
+            lock_class=MyLock,
+            library="some_lib",
+            client_class=object,
+            default_args=(1, 2, 3),
+            default_kwargs={"somekey": "someval"},
         )
 
-        self.assertTrue(isinstance(sherlock.backends.MyLock, dict))
-        self.assertEqual(sherlock.backends.MyLock["name"], name)
-        self.assertEqual(sherlock.backends.MyLock["lock_class"], lock_class)
-        self.assertEqual(sherlock.backends.MyLock["library"], library)
-        self.assertEqual(sherlock.backends.MyLock["client_class"], client_class)
-        self.assertEqual(sherlock.backends.MyLock["default_args"], args)
-        self.assertEqual(sherlock.backends.MyLock["default_kwargs"], kwargs)
+        spec = sherlock.backends.MY_BACKEND  # type: ignore[attr-defined]
+        assert spec["name"] == "MY_BACKEND"
+        assert spec["lock_class"] is MyLock
+        assert spec["library"] == "some_lib"
+        assert spec["client_class"] is object
+        assert spec["default_args"] == (1, 2, 3)
+        assert spec["default_kwargs"] == {"somekey": "someval"}
+        assert spec in sherlock.backends.valid_backends
 
-        self.assertTrue(sherlock.backends.MyLock in sherlock.backends.valid_backends)
+    def test_register_default_kwargs_not_shared(self) -> None:
+        class LockA(sherlock.BaseLock):
+            pass
+
+        class LockB(sherlock.BaseLock):
+            pass
+
+        sherlock.backends.register("A", LockA, "lib_a", object)
+        sherlock.backends.register("B", LockB, "lib_b", object)
+        sherlock.backends.A["default_kwargs"]["x"] = 1  # type: ignore[attr-defined]
+        assert sherlock.backends.B["default_kwargs"] == {}  # type: ignore[attr-defined]
+
+    def test_discovery_works_without_optional_extras(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for mod in ("redis", "pylibmc", "kubernetes", "kubernetes.client"):
+            monkeypatch.setitem(sys.modules, mod, None)
+        discovered = sherlock._discover_builtin_backends()
+        assert [b["name"] for b in discovered] == ["FILE"]
