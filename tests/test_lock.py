@@ -16,6 +16,7 @@ import kubernetes.client
 import kubernetes.client.exceptions
 import pytest
 import redis
+import valkey
 
 import sherlock
 
@@ -178,6 +179,40 @@ class TestRedisLock:
         assert lock.renew() is True
         renew_script.assert_called_once_with(keys=["lock"], args=["owner-id", -1])
 
+    def test_backend_errors_raise_lock_backend_exception(self) -> None:
+        client = Mock()
+        script = Mock(side_effect=redis.RedisError("connection reset"))
+        client.register_script.return_value = script
+        client.get.side_effect = redis.RedisError("connection reset")
+        lock = sherlock.RedisLock("lock", client=client)
+
+        with pytest.raises(sherlock.LockBackendException) as exc_info:
+            lock.acquire(blocking=False)
+        assert isinstance(exc_info.value.__cause__, redis.RedisError)
+
+        with pytest.raises(sherlock.LockBackendException):
+            lock.locked()
+
+        lock._owner = "owner-id"
+        with pytest.raises(sherlock.LockBackendException):
+            lock.renew()
+        with pytest.raises(sherlock.LockBackendException):
+            lock.release()
+
+    def test_release_and_renew_unowned_raise_lock_not_owned(self) -> None:
+        client = Mock()
+        client.register_script.return_value = Mock(return_value=0)
+        lock = sherlock.RedisLock("lock", client=client)
+
+        with pytest.raises(sherlock.LockNotOwnedException):
+            lock.release()
+        with pytest.raises(sherlock.LockNotOwnedException):
+            lock.renew()
+
+        lock._owner = "stale-owner"
+        with pytest.raises(sherlock.LockNotOwnedException):
+            lock.release()
+
 
 class TestValkeyLock:
     def test_key_names_without_and_with_namespace(self) -> None:
@@ -200,6 +235,21 @@ class TestValkeyLock:
 
         assert lock.renew() is True
         renew_script.assert_called_once_with(keys=["lock"], args=["owner-id", -1])
+
+    def test_backend_errors_raise_lock_backend_exception(self) -> None:
+        client = Mock()
+        client.register_script.return_value = Mock(
+            side_effect=valkey.ValkeyError("timeout")
+        )
+        client.get.side_effect = valkey.ValkeyError("timeout")
+        lock = sherlock.ValkeyLock("lock", client=client)
+
+        with pytest.raises(sherlock.LockBackendException) as exc_info:
+            lock.acquire(blocking=False)
+        assert isinstance(exc_info.value.__cause__, valkey.ValkeyError)
+
+        with pytest.raises(sherlock.LockBackendException):
+            lock.locked()
 
 
 class TestMCLock:
@@ -245,6 +295,26 @@ class TestMCLock:
         client.get.return_value = "other-owner"
 
         assert lock.renew() is False
+
+    def test_backend_errors_raise_lock_backend_exception(self) -> None:
+        pylibmc = pytest.importorskip("pylibmc")
+        client = Mock()
+        client.add.side_effect = pylibmc.Error("server down")
+        client.get.side_effect = pylibmc.Error("server down")
+        lock = sherlock.MCLock("lock", client=client)
+
+        with pytest.raises(sherlock.LockBackendException) as exc_info:
+            lock.acquire(blocking=False)
+        assert isinstance(exc_info.value.__cause__, pylibmc.Error)
+
+        with pytest.raises(sherlock.LockBackendException):
+            lock.locked()
+
+        lock._owner = "owner-id"
+        with pytest.raises(sherlock.LockBackendException):
+            lock.renew()
+        with pytest.raises(sherlock.LockBackendException):
+            lock.release()
 
 
 class TestKubernetesLock:
@@ -609,10 +679,11 @@ class TestFileLock:
         before = lock._data_file.read_text()
         with (
             patch("sherlock.lock.os.replace", side_effect=OSError("disk full")),
-            pytest.raises(OSError, match="disk full"),
+            pytest.raises(sherlock.LockBackendException) as exc_info,
         ):
             lock.renew()
 
+        assert isinstance(exc_info.value.__cause__, OSError)
         assert lock._data_file.read_text() == before
         assert list(tmp_path.glob("*.tmp")) == []
         lock.release()
