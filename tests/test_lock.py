@@ -981,6 +981,7 @@ class TestFileLock:
         time.sleep(0.15)
         assert lock.locked() is False
 
+        lock.expire = 30
         assert lock.acquire() is True
         assert lock._owner != first_owner
         lock.release()
@@ -1178,7 +1179,7 @@ class TestFileLock:
             return True
 
         lock_a = sherlock.FileLock(
-            "fenced-lock", client=tmp_path, expire=0.1, fencing=True
+            "fenced-lock", client=tmp_path, expire=30, fencing=True
         )
         lock_b = sherlock.FileLock(
             "fenced-lock", client=tmp_path, expire=30, fencing=True
@@ -1191,7 +1192,9 @@ class TestFileLock:
         lock_a.release()
         assert lock_a.fencing_token is None
 
-        # Re-acquire increments monotonically across release
+        # Re-acquire increments monotonically across release; use short expiry
+        # so Worker B can take over after the pause below.
+        lock_a.expire = 0.1
         assert lock_a.acquire() is True
         t2 = lock_a.fencing_token
         assert t2 == 2
