@@ -6,7 +6,7 @@ import unittest
 from importlib import reload
 from unittest.mock import Mock
 
-import etcd
+import redis
 
 import sherlock
 from sherlock import _Configuration
@@ -34,9 +34,9 @@ class TestConfiguration(unittest.TestCase):
 
     def test_backend_gets_backend_when_backend_is_set(self):
         # When backend is set
-        self.configure.backend = sherlock.backends.ETCD
+        self.configure.backend = sherlock.backends.REDIS
         self.assertEqual(self.configure._backend, self.configure.backend)
-        self.assertEqual(self.configure._backend, sherlock.backends.ETCD)
+        self.assertEqual(self.configure._backend, sherlock.backends.REDIS)
 
     def test_backend_raises_error_on_setting_invalid_backend(self):
         def _test():
@@ -46,8 +46,8 @@ class TestConfiguration(unittest.TestCase):
         self.assertRaises(ValueError, _test)
 
     def test_backend_sets_backend_value(self):
-        self.configure.backend = sherlock.backends.ETCD
-        self.assertEqual(self.configure._backend, sherlock.backends.ETCD)
+        self.configure.backend = sherlock.backends.REDIS
+        self.assertEqual(self.configure._backend, sherlock.backends.REDIS)
 
     def test_client_returns_the_set_client_object(self):
         client = Mock()
@@ -65,12 +65,12 @@ class TestConfiguration(unittest.TestCase):
         self.assertRaises(ValueError, _test)
 
     def test_client_returns_client_when_not_set_but_backend_is_set(self):
-        self.configure.backend = sherlock.backends.ETCD
-        self.assertTrue(isinstance(self.configure.client, etcd.Client))
+        self.configure.backend = sherlock.backends.REDIS
+        self.assertTrue(isinstance(self.configure.client, redis.StrictRedis))
 
     def test_client_sets_valid_client_obj_only_when_backend_set(self):
         # When backend is set and client object is invalid
-        self.configure.backend = sherlock.backends.ETCD
+        self.configure.backend = sherlock.backends.REDIS
 
         def _test():
             self.configure.client = None
@@ -78,17 +78,17 @@ class TestConfiguration(unittest.TestCase):
         self.assertRaises(ValueError, _test)
 
         # When backend is set and client object is valid
-        self.configure.client = etcd.Client()
+        self.configure.client = redis.StrictRedis()
 
     def test_client_sets_valid_client_obj_only_when_backend_not_set(self):
         # When backend is not set and client library is available and client is
         # valid
         self.configure._backend = None
         self.assertEqual(self.configure.backend, None)
-        client_obj = etcd.Client()
+        client_obj = redis.StrictRedis()
         self.configure.client = client_obj
         self.assertEqual(self.configure.client, client_obj)
-        self.assertTrue(isinstance(self.configure.client, etcd.Client))
+        self.assertTrue(isinstance(self.configure.client, redis.StrictRedis))
 
         # When backend is not set and client library is available and client is
         # invalid
@@ -107,7 +107,7 @@ class TestConfiguration(unittest.TestCase):
         self.configure._backend = None
         self.configure._client = None
         self.assertEqual(self.configure.backend, None)
-        client_obj = etcd.Client()
+        client_obj = redis.StrictRedis()
         self.configure.client = client_obj
 
 

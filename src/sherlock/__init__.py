@@ -232,7 +232,6 @@ import pathlib
 # Import important Lock classes
 from . import lock
 from .lock import (
-    EtcdLock,
     FileLock,
     KubernetesLock,
     Lock,
@@ -248,7 +247,6 @@ __all__ = [
     "Lock",
     "LockException",
     "LockTimeoutException",
-    "EtcdLock",
     "FileLock",
     "KubernetesLock",
     "MCLock",
@@ -275,21 +273,6 @@ class _Backends(object):
             "default_kwargs": {},
         }
         _valid_backends.append(REDIS)
-    except ImportError:
-        pass
-
-    try:
-        import etcd
-
-        ETCD = {
-            "name": "ETCD",
-            "library": "etcd",
-            "client_class": etcd.Client,
-            "lock_class": "EtcdLock",
-            "default_args": (),
-            "default_kwargs": {},
-        }
-        _valid_backends.append(ETCD)
     except ImportError:
         pass
 
@@ -545,11 +528,7 @@ class _Configuration(object):
                     self.backend = backend
             if self._client is None:
                 raise ValueError(
-                    "The provided object is not a valid client"
-                    "object. Client objects can only be "
-                    "instances of redis library's client class, "
-                    "python-etcd library's client class or "
-                    "pylibmc library's client class."
+                    "The provided object is not a valid client object."
                 )
 
     def update(self, **kwargs):
