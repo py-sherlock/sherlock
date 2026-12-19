@@ -177,6 +177,29 @@ class TestRedisLock:
         renew_script.assert_called_once_with(keys=["lock"], args=["owner-id", -1])
 
 
+class TestValkeyLock:
+    def test_key_names_without_and_with_namespace(self) -> None:
+        lock = sherlock.ValkeyLock("lock")
+        assert lock._key_name == "lock"
+
+        lock = sherlock.ValkeyLock("lock", namespace="local_namespace")
+        assert lock._key_name == "local_namespace_lock"
+
+        sherlock.configure(namespace="global_namespace")
+        lock = sherlock.ValkeyLock("lock")
+        assert lock._key_name == "global_namespace_lock"
+
+    def test_renew_with_no_expire_passes_sentinel(self) -> None:
+        client = Mock()
+        renew_script = Mock(return_value=1)
+        client.register_script.return_value = renew_script
+        lock = sherlock.ValkeyLock("lock", client=client, expire=None)
+        lock._owner = "owner-id"
+
+        assert lock.renew() is True
+        renew_script.assert_called_once_with(keys=["lock"], args=["owner-id", -1])
+
+
 class TestMCLock:
     def test_key_names_without_and_with_namespace(self) -> None:
         pytest.importorskip("pylibmc")
@@ -523,6 +546,7 @@ class TestFileLock:
     ("lock_cls", "args", "missing_module", "expected_extra"),
     [
         (sherlock.RedisLock, ("lock",), "redis", "redis"),
+        (sherlock.ValkeyLock, ("lock",), "valkey", "valkey"),
         (sherlock.MCLock, ("lock",), "pylibmc", "memcached"),
         (sherlock.KubernetesLock, ("lock", "default"), "kubernetes", "kubernetes"),
         (sherlock.FileLock, ("lock",), "filelock", "filelock"),

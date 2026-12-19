@@ -68,7 +68,7 @@ jobs:
 
       - name: Install dependencies (without pylibmc)
         if: runner.os == 'Windows' || endsWith(matrix.python-version, 't')
-        run: uv sync --locked --extra filelock --extra redis --extra kubernetes --group test
+        run: uv sync --locked --extra filelock --extra redis --extra valkey --extra kubernetes --group test
 
       - name: Run unit tests
         run: uv run pytest -m "not integration" --ignore=tests/integration
@@ -93,6 +93,16 @@ jobs:
           --health-timeout 3s
           --health-retries 10
 
+      valkey:
+        image: valkey/valkey:8-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
       memcached:
         image: memcached:1.6-alpine
         ports:
@@ -101,6 +111,8 @@ jobs:
     env:
       REDIS_HOST: 127.0.0.1
       REDIS_PORT: "6379"
+      VALKEY_HOST: 127.0.0.1
+      VALKEY_PORT: "6380"
       MEMCACHED_HOST: 127.0.0.1
       MEMCACHED_PORT: "11211"
       KUBECONFIG: ${{ github.workspace }}/kubeconfig.yaml

@@ -30,6 +30,7 @@ __all__ = [
     "LockTimeoutException",
     "MCLock",
     "RedisLock",
+    "ValkeyLock",
 ]
 
 _RFC_1123_DNS_LABEL = re.compile(r"^(?![0-9]+$)(?!-)[a-zA-Z0-9-]{1,63}(?<!-)$")
@@ -215,8 +216,8 @@ class Lock(BaseLock):
         return self._require_proxy().locked()
 
 
-class RedisLock(BaseLock):
-    """Distributed lock backed by Redis."""
+class _RedisProtocolLock(BaseLock):
+    """Shared Lua-script lock implementation for Redis-protocol backends."""
 
     _acquire_script = """
     local result = redis.call('SETNX', KEYS[1], ARGV[1])
@@ -250,23 +251,8 @@ class RedisLock(BaseLock):
     return result
     """
 
-    def __init__(self, lock_name: str, **kwargs: Any) -> None:
-        """Initialize a Redis-backed lock.
-
-        Requires the `redis` extra (`pip install sherlock[redis]`).
-        """
-        try:
-            import redis
-        except ImportError as exc:
-            raise ImportError("Please install `sherlock` with `redis` extras.") from exc
-
-        super().__init__(lock_name, **kwargs)
-
-        if self.client is None:
-            self.client = redis.Redis(host="localhost", port=6379, db=0)
-
+    def _register_scripts(self) -> None:
         self._owner: str | None = None
-
         self._acquire_func = self.client.register_script(self._acquire_script)
         self._release_func = self.client.register_script(self._release_script)
         self._renew_func = self.client.register_script(self._renew_script)
@@ -309,6 +295,50 @@ class RedisLock(BaseLock):
     @property
     def _locked(self) -> bool:
         return self.client.get(self._key_name) is not None
+
+
+class RedisLock(_RedisProtocolLock):
+    """Distributed lock backed by Redis."""
+
+    def __init__(self, lock_name: str, **kwargs: Any) -> None:
+        """Initialize a Redis-backed lock.
+
+        Requires the `redis` extra (`pip install sherlock[redis]`).
+        """
+        try:
+            import redis
+        except ImportError as exc:
+            raise ImportError("Please install `sherlock` with `redis` extras.") from exc
+
+        super().__init__(lock_name, **kwargs)
+
+        if self.client is None:
+            self.client = redis.Redis(host="localhost", port=6379, db=0)
+
+        self._register_scripts()
+
+
+class ValkeyLock(_RedisProtocolLock):
+    """Distributed lock backed by Valkey (via `valkey`)."""
+
+    def __init__(self, lock_name: str, **kwargs: Any) -> None:
+        """Initialize a Valkey-backed lock.
+
+        Requires the `valkey` extra (`pip install sherlock[valkey]`).
+        """
+        try:
+            import valkey
+        except ImportError as exc:
+            raise ImportError(
+                "Please install `sherlock` with `valkey` extras."
+            ) from exc
+
+        super().__init__(lock_name, **kwargs)
+
+        if self.client is None:
+            self.client = valkey.Valkey(host="localhost", port=6379, db=0)
+
+        self._register_scripts()
 
 
 class MCLock(BaseLock):
