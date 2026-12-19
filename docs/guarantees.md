@@ -20,38 +20,39 @@ Start protected work **only** after `lock.acquire()` returns `True` (or after en
 
 ### What should I do if I am no longer sure I hold the lock?
 
-**Stop relying on the lock immediately.** Treat both a confirmed loss of ownership (`renew()` returning `False`) and an indeterminate backend error (network timeout, dropped connection, or API error during `acquire()` or `renew()`) as loss of mutual exclusion:
+**Stop relying on the lock immediately.** Treat both a failed renewal (`renew()` returning `False`) and an indeterminate backend error (network timeout, dropped connection, or API error during `acquire()` or `renew()`) as loss of mutual exclusion:
 
 - **Stop** starting new protected steps and abort in-progress work if possible.
-- **Confirmed loss (`renew() -> False`):** Another caller may already hold the lock. Do not assume `release()` is needed; simply abandon work and, if appropriate, re-acquire from scratch before retrying.
+- **Renewal failed (`renew() -> False`):** The backend rejected the renewal (for example, the lock expired, was taken over by a successor, or hit a concurrent lease update conflict). Stop relying on the lock; do not assume you still own it, and re-acquire from scratch before retrying.
 - **Indeterminate outcome (timeout / transport error):** The backend *may* have applied your `acquire()` or `renew()` before the response was lost.
   - Do **not** assume the lock is free.
   - Do **not** blindly retry with the same instance as if nothing happened.
-  - Let the lease expire (or, for `acquire()`, only retry after verifying/waiting out the lease or ensuring your downstream operations are idempotent).
+  - Let the lease expire before retrying (and note that replaying the *same* operation safely requires idempotency, while preventing a stale worker from overwriting newer state requires version-checked writes, fencing, or a database constraint).
 
 ---
 
 ## Explicit API Contract
 
-Sherlock's common API (`BaseLock` and all built-in backends) distinguishes between **confirmed outcomes**, **programming errors**, and **indeterminate backend failures**.
+Sherlock's common API (`BaseLock` and all built-in backends) distinguishes between **successful outcomes**, **confirmed contention / local polling timeouts**, **failed renewals**, **programming errors**, and **indeterminate backend failures**.
 
 | Operation | Result | Meaning | Required Caller Action |
 | :--- | :--- | :--- | :--- |
 | `acquire(blocking=False)` | Returns `True` | **Confirmed acquisition.** This instance holds the lock with a fresh owner ID and lease (`expire`). | Safe to start work. |
 | `acquire(blocking=False)` | Returns `False` | **Confirmed contention.** Another owner held the lock when checked; this instance did not acquire it. | Do not start work; skip or retry later. |
-| `acquire(blocking=True)` | Returns `True` | **Confirmed acquisition** within `timeout`. | Safe to start work. |
-| `acquire(blocking=True)` | Raises `LockTimeoutException` | **Local wait timeout.** `self.timeout` elapsed without a confirmed acquisition. | Do not start work; backoff or fail the job. |
-| `acquire(...)` | Raises backend / transport exception *(e.g. `RedisError`, `ValkeyError`, `pylibmc.Error`, `LockException` wrapping `ApiException`, `OSError`)* | **Indeterminate outcome.** The request may have timed out *after* the backend already created or updated the lock. | Do not start work. Ownership is uncertain; allow `expire` to elapse or rely on idempotent downstream work before retrying. |
+| `acquire(blocking=True)` | Returns `True` | **Confirmed acquisition.** Note that `self.timeout` is a **local polling budget**, not a hard wall-clock cancellation deadline for an in-flight backend call: if a slow backend request succeeds after `self.timeout` has elapsed, `acquire()` still returns `True`. Configure socket/request timeouts separately on the backend client. | Safe to start work (check remaining lease margin if acquisition took unusually long). |
+| `acquire(blocking=True)` | Raises `LockTimeoutException` | **Local polling budget exhausted.** `self.timeout` elapsed without a confirmed acquisition. | Do not start work; backoff or fail the job. |
+| `acquire(...)` | Raises backend / transport exception *(e.g. `RedisError`, `ValkeyError`, `pylibmc.Error`, `LockException` wrapping `ApiException`, `OSError`)* | **Indeterminate outcome.** The request may have timed out *after* the backend already created or updated the lock. | Do not start work. Ownership is uncertain; allow `expire` to elapse before retrying. |
 | `renew()` | Returns `True` | **Confirmed renewal.** This instance still owned the lock and its expiry was extended. | Safe to continue work. |
-| `renew()` | Returns `False` | **Confirmed loss of ownership.** The lock expired, was deleted, or was acquired by a successor. | **Stop work immediately.** Do not rely on the lock. |
+| `renew()` | Returns `False` | **Renewal failed.** The backend did not extend the lease (for example, the lock expired, was replaced by a successor, or failed an optimistic-concurrency conflict check). | **Stop relying on the lock immediately.** Abort or avoid further protected work. |
 | `renew()` | Raises `LockException` (`"Lock was not set by this process."`) | **Programming error.** Called before `acquire()` succeeded or after `release()`. | Fix caller lifecycle. |
 | `renew()` | Raises backend / transport exception | **Indeterminate outcome.** Renewal may or may not have been applied by the backend. | **Stop relying on the lock.** Assume ownership may expire; abort or guard downstream writes. |
-| `release()` | Returns `None` | **Released (or already absent on Kubernetes / FileLock).** `self._owner` is cleared. | Lock is no longer held by this instance. |
-| `release()` | Raises `LockException` | **Not held by this instance** (never acquired, already released, or expired/replaced on Redis, Valkey, or Memcached), or backend delete failed on Kubernetes. | Log/investigate if unexpected; do not assume the lock was still yours before `release()`. |
+| `release()` | Returns `None` | **Released (or already absent/replaced on Kubernetes / FileLock when detected on read).** `self._owner` is cleared. | Lock is no longer held by this instance. |
+| `release()` | Raises `LockException` | **Not held by this instance** (never acquired, already released, or expired/replaced on Redis, Valkey, or Memcached), or a Kubernetes `delete` precondition (`Conflict`) / API failure occurred. | Log/investigate if unexpected; do not assume the lock was still yours before `release()`. |
 | `release()` | Raises backend / transport exception | **Indeterminate outcome.** The backend may or may not have removed the lock. | Allow `expire` to clear the lock automatically (ensure `expire` is not `None`). |
 
-!!! note "Distinguishing indeterminate timeouts"
-    In `v0.5.0`, backend client exceptions (`redis.RedisError`, `valkey.ValkeyError`, `pylibmc.Error`, `OSError`, etc.) propagate directly, while unexpected Kubernetes API errors are wrapped in `LockException` with `__cause__` set to the underlying `ApiException`. Always distinguish `acquire(blocking=False) -> False` / `LockTimeoutException` (confirmed non-acquisition) from transport/API exceptions (indeterminate outcome).
+!!! note "Timeouts and backend exceptions"
+    - `timeout` in `sherlock.configure()` / `Lock(..., timeout=...)` bounds how long Sherlock keeps *retrying* failed non-blocking acquire attempts; it does **not** interrupt a hung backend socket call. Always configure client-level socket/request timeouts (e.g. `socket_timeout` on `redis.Redis` / `valkey.Valkey`, `_request_timeout` on Kubernetes, etc.).
+    - In `v0.5.0`, backend client exceptions (`redis.RedisError`, `valkey.ValkeyError`, `pylibmc.Error`, `OSError`, etc.) propagate directly, while unexpected Kubernetes API errors are wrapped in `LockException` with `__cause__` set to the underlying `ApiException`.
 
 ---
 
@@ -67,12 +68,12 @@ No distributed lock is stronger than the datastore and topology backing it. Topo
 | **`ValkeyLock`** — Async replication / Cluster failover | **Not guaranteed across failover** (asynchronous replication can lose a lock write during primary promotion). | **Atomic** per primary; does not resolve split-brain across failover. | **Server-side TTL**; **caller-driven** renewal. | **None** in `v0.5.0`. |
 | **`KubernetesLock`** — Kubernetes API + etcd Raft quorum | **Survives control-plane leader failover** and single-node failures while etcd maintains Raft quorum. Uses `create_namespaced_lease` (`Conflict`) and `replace_namespaced_lease` optimistic concurrency (`resource_version`). | **Atomic** via Kubernetes `metadata.resource_version` preconditions on both `replace` (renew) and `delete` (release). A stale holder cannot overwrite or delete a successor's lease. | **Lease expiry** (`renew_time + lease_duration_seconds`), evaluated by the **acquiring/checking caller's UTC wall clock** (requires NTP-synchronized clocks across nodes). Renewal is **caller-driven**. `expire=None` disables expiry (manual cleanup required). | **None** in `v0.5.0`. |
 | **`MCLock`** — Memcached (single node / ephemeral LRU cache) | **Best-effort only.** Uses atomic `add`, but Memcached is an **ephemeral in-memory LRU cache**: keys can be evicted under memory pressure or lost on restart, breaking mutual exclusion. Use only for duplicate-work suppression, never for durable state protection. | **Not atomic.** `_release()` performs `get()` then `delete()`, and `_renew()` performs `get()` then `set()`. A process pause between `get()` and the write spanning expiry + takeover can disturb a successor's lock. | **Server-side TTL** (governed by the **Memcached server clock**), plus unpredictable **LRU eviction**. Renewal is **caller-driven**. | **None** in `v0.5.0`. |
-| **`FileLock`** — Local filesystem (single host) | Exclusive across processes on a **single host** using OS advisory file locks (`filelock`) guarding a `.json` metadata file. **Not** safe across hosts unless the shared filesystem provides strict advisory lock semantics (most network filesystems such as NFS do not). | **Atomic on the host:** existence checks, owner verification, unlink, and expiry updates all run while holding the underlying `.lock` OS mutex. | **Timestamp expiry** stored in `<key>.json`, evaluated by the **host's UTC wall clock**. Renewal is **caller-driven**. `expire=None` disables expiry (manual cleanup required). | **None** in `v0.5.0`. |
+| **`FileLock`** — Local filesystem (single host) | Exclusive across processes on a **single host** using OS advisory file locks (`filelock`) guarding a `.json` metadata file. **Not** safe across hosts unless the shared filesystem provides strict advisory lock semantics (most network filesystems such as NFS do not). | **Atomic on the host:** existence checks, owner verification, unlink, and metadata updates (via sibling temp file + `fsync` + `os.replace`) all run while holding the underlying `.lock` OS mutex. | **Timestamp expiry** stored in `<key>.json`, evaluated by the **host's UTC wall clock**. Atomic metadata replacement protects against truncated JSON on process crash (`SIGKILL`), though an abrupt power loss without directory fsync can still leave filesystem-level inconsistencies. Renewal is **caller-driven**; `expire=None` disables expiry. | **None** in `v0.5.0`. |
 
 !!! tip "Choosing a backend"
     - **Suppressing duplicate work (best-effort efficiency):** Any backend fits — `RedisLock`, `ValkeyLock`, `FileLock`, or `MCLock`.
     - **Higher availability across control-plane failovers:** Prefer `KubernetesLock` (Raft-backed etcd quorum, with NTP-synced worker clocks).
-    - **Protecting durable state against stale writers:** Because Sherlock `v0.5.0` does not provide fencing tokens, pair Sherlock with **idempotent writes** or **optimistic concurrency / compare-and-swap (CAS)** on the protected resource itself.
+    - **Protecting durable state against stale writers:** Because Sherlock `v0.5.0` does not provide fencing tokens, protect mutations on the target datastore directly with **version-checked writes (CAS / optimistic concurrency)**, **fencing**, or a **database constraint enforcing the invariant**.
 
 ---
 
@@ -89,14 +90,18 @@ No distributed lock is stronger than the datastore and topology backing it. Topo
 
 **Expected Sherlock behavior:**
 
-- `lock_a.renew()` returns **`False`** (confirmed loss of ownership). Worker A must stop work.
+- `lock_a.renew()` returns **`False`** (renewal failed). Worker A must stop relying on the lock.
 - `lock_a.release()` **does not remove Worker B's lock**:
   - On `RedisLock` and `ValkeyLock`, the atomic Lua script sees a mismatched owner and raises `LockException`.
-  - On `KubernetesLock` and `FileLock`, the owner check sees Worker B's identity and leaves Worker B's lease/file intact.
-  - On `MCLock`, if `get()` sees Worker B's owner ID, `release()` raises `LockException` (note: as documented above, `MCLock`'s check-then-delete is not atomic if Worker A pauses *between* `get()` and `delete()`).
+  - On `KubernetesLock`, if `read_namespaced_lease` already sees Worker B, `release()` leaves Worker B's lease untouched and returns `None`; if Worker B takes over *between* `read_namespaced_lease` and `delete_namespaced_lease`, Kubernetes rejects the stale `resource_version` precondition with `Conflict` and Sherlock raises `LockException` while leaving Worker B's lease intact.
+  - On `FileLock`, the owner check inside the OS `.lock` mutex sees Worker B's owner ID and leaves Worker B's metadata intact.
+  - On `MCLock`, if `get()` sees Worker B's owner ID, `release()` raises `LockException` (note: `MCLock`'s check-then-delete is not atomic if Worker A pauses *between* `get()` and `delete()`).
 - Worker B's lock remains active (`lock_b.locked() is True` and `lock_b.renew() is True`).
 
-**Test coverage:** Verified in `test_stale_holder_cannot_renew_or_release_successor_lock` in `tests/test_lock.py` (`FileLock`) and `tests/integration/test_lock.py` (`RedisLock`, `ValkeyLock`, `MCLock`, `KubernetesLock`).
+**Test coverage:**
+
+- End-to-end expiry + takeover + stale `renew()`/`release()`: `test_stale_holder_cannot_renew_or_release_successor_lock` in `tests/test_lock.py` (`FileLock`) and `tests/integration/test_lock.py` (`RedisLock`, `ValkeyLock`, `MCLock`, `KubernetesLock`).
+- Deterministic read-then-mutate race on Kubernetes `resource_version` preconditions: `test_renew_replace_conflict_returns_false` and `test_release_precondition_conflict_between_read_and_delete` in `tests/test_lock.py`.
 
 ---
 
@@ -110,7 +115,7 @@ No distributed lock is stronger than the datastore and topology backing it. Topo
 
 **Pitfall (`expire=None`):** If a lock is acquired with `expire=None` and the holder crashes before releasing, the lock remains held indefinitely and requires **manual cleanup** in the backend store. Always set a finite `expire` and call `renew()` periodically for long-running work unless manual recovery is intentional.
 
-**Test coverage:** Verified in `test_acquire_check_expiry`, `test_acquire_expired_lock`, and `test_acquire_check_expire_is_not_set` across `tests/test_lock.py` and `tests/integration/test_lock.py`.
+**Test coverage:** Verified in `test_acquire_check_expiry`, `test_acquire_expired_lock`, `test_acquire_check_expire_is_not_set`, and `test_metadata_write_is_atomic_and_cleans_up_temp_files` across `tests/test_lock.py` and `tests/integration/test_lock.py`.
 
 ---
 
@@ -124,18 +129,25 @@ No distributed lock is stronger than the datastore and topology backing it. Topo
 **How to recover safely:**
 
 - Treat the exception as **indeterminate ownership** — do **not** proceed with protected work.
-- Because the backend may have granted the lock with TTL `expire`, wait or use backoff before retrying, and ensure the protected operation is **idempotent** in case work started before a failed `renew()`.
+- Configure explicit client-level socket/request timeouts so `acquire()` and `renew()` cannot hang indefinitely.
+- Because the backend may have granted or extended the lock with TTL `expire`, wait or back off before retrying. If replaying the exact same unit of work, make that operation idempotent; if mutating shared durable state, also enforce the invariant on the write itself (see Scenario 4).
 
 ```python
 import redis
 from sherlock import LockException, LockTimeoutException, RedisLock
 
+client = redis.Redis(
+    host="localhost",
+    port=6379,
+    socket_connect_timeout=2,
+    socket_timeout=2,
+)
 lock = RedisLock("invoice-batch", client=client, expire=30, timeout=5)
 
 try:
     lock.acquire()
 except LockTimeoutException:
-    # Confirmed: did not acquire within 5s. Safe to skip/retry later.
+    # Local polling budget exhausted without acquisition. Safe to skip/retry later.
     return
 except redis.RedisError:
     # Indeterminate: Redis may have applied SETNX before the error.
@@ -144,10 +156,10 @@ except redis.RedisError:
 
 try:
     for chunk in work_chunks:
-        process_idempotently(chunk)
+        apply_chunk_safely(chunk)
         try:
             if not lock.renew():
-                # Confirmed loss of ownership: stop immediately.
+                # Renewal failed: stop relying on the lock immediately.
                 return
         except redis.RedisError:
             # Indeterminate renewal: stop relying on the lock immediately.
@@ -167,12 +179,15 @@ finally:
 
 Even with atomic owner-only `renew()` and `release()`, **a lock alone cannot stop an already-paused process from writing to a downstream store**:
 
-1. Worker A acquires `"account-42"` (`expire=10`).
+1. Worker A acquires `"account-42"` (`expire=10`) and reads state at version 1.
 2. Worker A pauses for 15 seconds *after* `acquire()` returned `True`, right before writing to a database or object store.
 3. The lock expires; Worker B acquires `"account-42"` and writes version 2 to the database.
-4. Worker A wakes up (without calling `renew()`) and writes stale version 1 over Worker B's update.
+4. Worker A wakes up (without calling `renew()`) and submits its stale update over Worker B's version 2.
 
-Preventing this requires **monotonic fencing tokens** checked atomically by the protected resource on every write (e.g. `UPDATE ... WHERE fencing_token < :token`).
+Note that **idempotency alone does not prevent this**: idempotency suppresses a duplicate replay of the *same* operation, whereas a stale worker can submit a *different* update computed from stale state and overwrite newer data.
 
-- **Current status (`v0.5.0`):** Sherlock does **not** issue fencing tokens.
-- **Guidance:** Use Sherlock on its own for **efficiency / duplicate-work suppression**. When mutating **durable state**, protect the write itself with **idempotency keys** or **optimistic concurrency control (version/ETag CAS)** in the target datastore.
+- **Current status (`v0.5.0`):** Sherlock does **not** issue monotonic fencing tokens (tracked for a future release in [#102](https://github.com/py-sherlock/sherlock/issues/102)).
+- **How to protect durable state:** Pair Sherlock with an atomic check on the target resource itself:
+  - **Version-checked writes / compare-and-swap** (e.g. `UPDATE accounts SET ... , version = version + 1 WHERE id = :id AND version = :expected_version`, or S3 `If-Match` ETag checks),
+  - **Monotonic fencing tokens** checked atomically with the write (`WHERE fencing_token < :token`), or
+  - **A database constraint** (unique constraint, state-transition guard, or transaction isolation) that enforces the actual invariant regardless of lock ownership.

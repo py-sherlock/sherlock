@@ -398,7 +398,9 @@ class TestKubernetesLock:
         lock._owner = "test-identity"
         now = lock._now()
         client.read_namespaced_lease.return_value = kubernetes.client.V1Lease(
-            metadata=kubernetes.client.V1ObjectMeta(name="lock", namespace="default"),
+            metadata=kubernetes.client.V1ObjectMeta(
+                name="lock", namespace="default", resource_version="42"
+            ),
             spec=kubernetes.client.V1LeaseSpec(
                 acquire_time=now,
                 holder_identity=lock._owner,
@@ -410,6 +412,36 @@ class TestKubernetesLock:
             kubernetes.client.exceptions.ApiException(reason="Conflict")
         )
         assert lock.renew() is False
+        body = client.replace_namespaced_lease.call_args.kwargs["body"]
+        assert body.metadata.resource_version == "42"
+
+    def test_release_precondition_conflict_between_read_and_delete(self) -> None:
+        client = Mock()
+        lock = sherlock.KubernetesLock("lock", "default", client=client)
+        lock._owner = "worker-a"
+        now = lock._now()
+        client.read_namespaced_lease.return_value = kubernetes.client.V1Lease(
+            metadata=kubernetes.client.V1ObjectMeta(
+                name="lock", namespace="default", resource_version="42"
+            ),
+            spec=kubernetes.client.V1LeaseSpec(
+                acquire_time=now,
+                holder_identity="worker-a",
+                lease_duration_seconds=60,
+                renew_time=now,
+            ),
+        )
+        # Simulate Worker B taking over the Lease (bumping resource_version)
+        # between read_namespaced_lease and delete_namespaced_lease.
+        client.delete_namespaced_lease.side_effect = (
+            kubernetes.client.exceptions.ApiException(reason="Conflict")
+        )
+
+        with pytest.raises(sherlock.LockException, match=r"Failed to release Lock\."):
+            lock.release()
+
+        delete_options = client.delete_namespaced_lease.call_args.kwargs["body"]
+        assert delete_options.preconditions.resource_version == "42"
 
 
 class TestFileLock:
@@ -560,6 +592,28 @@ class TestFileLock:
         assert lock_b.renew() is True
         lock_b.release()
         assert lock_b.locked() is False
+
+    def test_metadata_write_is_atomic_and_cleans_up_temp_files(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        lock = sherlock.FileLock("atomic-lock", client=tmp_path, expire=30)
+        assert lock.acquire() is True
+        assert lock.renew() is True
+
+        # No stray .tmp files left in directory
+        assert list(tmp_path.glob("*.tmp")) == []
+
+        # Simulated failure during os.replace preserves existing valid metadata
+        before = lock._data_file.read_text()
+        with (
+            patch("sherlock.lock.os.replace", side_effect=OSError("disk full")),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            lock.renew()
+
+        assert lock._data_file.read_text() == before
+        assert list(tmp_path.glob("*.tmp")) == []
+        lock.release()
 
 
 @pytest.mark.parametrize(
