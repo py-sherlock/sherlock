@@ -41,24 +41,20 @@ jobs:
       - name: Run pycodestyle
         run: uv run pycodestyle src tests
 
-  test:
-    name: Test Python ${{ matrix.py }} - ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}-latest
+  unit-tests:
+    name: Unit tests (Python ${{ matrix.python-version }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
 
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu
-        py:
-          - "3.11"
-          - "3.12"
-          - "3.13"
-          - "3.14"
-
-    env:
-      REDIS_HOST: 127.0.0.1
-      MEMCACHED_HOST: 127.0.0.1
+        os: [ubuntu-latest]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: macos-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.13"
 
     steps:
       - uses: actions/checkout@v6
@@ -66,15 +62,72 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
-          python-version: ${{ matrix.py }}
+          python-version: ${{ matrix.python-version }}
           enable-cache: true
 
-      - name: Install sherlock
-        run: uv sync --locked --all-extras
+      - name: Install dependencies (Unix)
+        if: runner.os != 'Windows'
+        run: uv sync --locked --all-extras --all-groups
 
-      - name: Run tests
-        run: uv run tox
+      - name: Install dependencies (Windows)
+        if: runner.os == 'Windows'
+        run: uv sync --locked --extra filelock --extra redis --extra kubernetes --all-groups
 
-      - uses: codecov/codecov-action@v5
+      - name: Run unit tests
+        run: uv run pytest -m "not integration" --ignore=tests/integration
+
+  integration-tests:
+    name: Integration tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+      memcached:
+        image: memcached:1.6-alpine
+        ports:
+          - 11211:11211
+
+    env:
+      REDIS_HOST: 127.0.0.1
+      REDIS_PORT: "6379"
+      MEMCACHED_HOST: 127.0.0.1
+      MEMCACHED_PORT: "11211"
+      KUBECONFIG: ${{ github.workspace }}/kubeconfig.yaml
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Start k3s
+        run: docker compose up -d --wait k3s
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
         with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --all-extras --all-groups
+
+      - name: Run full test suite
+        run: uv run pytest --cov --cov-report=term --cov-report=xml:coverage.xml
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v5
+        with:
+          files: coverage.xml
           fail_ci_if_error: false
