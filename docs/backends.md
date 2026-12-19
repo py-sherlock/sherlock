@@ -1,6 +1,6 @@
 # Backends
 
-Sherlock supports four built-in backends via optional extras.
+Sherlock supports five built-in backends via optional extras.
 
 ## Redis (`RedisLock`)
 
@@ -16,6 +16,23 @@ from sherlock import RedisLock
 
 client = redis.Redis(host="localhost", port=6379, db=0)
 with RedisLock("my_lock", client=client, namespace="app", expire=30):
+    ...
+```
+
+## Valkey (`ValkeyLock`)
+
+- **Extra:** `sherlock[valkey]` (`valkey>=6.0`)
+- **Backend constant:** `sherlock.backends.VALKEY`
+- **Default client:** `valkey.Valkey(host="localhost", port=6379, db=0)`
+
+`ValkeyLock` shares the same atomic Lua-script implementation as `RedisLock` and uses `valkey-py` natively without requiring `redis-py`.
+
+```python
+import valkey
+from sherlock import ValkeyLock
+
+client = valkey.Valkey(host="localhost", port=6379, db=0)
+with ValkeyLock("my_lock", client=client, namespace="app", expire=30):
     ...
 ```
 

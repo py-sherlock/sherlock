@@ -7,7 +7,7 @@ Sherlock provides a clean API modeled on Python's standard library `threading.Lo
 ## Features
 
 - **`threading.Lock`-like API** — `acquire()`, `release()`, `renew()`, `locked()`, and `with` context manager support.
-- **Pluggable backends** — Redis, Memcached, Kubernetes Leases, and local filesystem out of the box.
+- **Pluggable backends** — Redis, Valkey, Memcached, Kubernetes Leases, and local filesystem out of the box.
 - **Optional dependencies** — Install only the backend client library you need.
 - **Fully typed** — Ships inline PEP 484 type annotations and a `py.typed` marker.
 - **Extensible** — Register custom backends by subclassing `sherlock.BaseLock`.
@@ -19,6 +19,10 @@ Install Sherlock with the extra(s) for the backend(s) you plan to use:
 === "Redis"
     ```bash
     pip install "sherlock[redis]"
+    ```
+=== "Valkey"
+    ```bash
+    pip install "sherlock[valkey]"
     ```
 === "Memcached"
     ```bash

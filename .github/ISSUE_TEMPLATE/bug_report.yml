@@ -25,6 +25,7 @@ body:
       label: Backend
       options:
         - Redis (RedisLock)
+        - Valkey (ValkeyLock)
         - Memcached (MCLock)
         - Kubernetes (KubernetesLock)
         - File (FileLock)
