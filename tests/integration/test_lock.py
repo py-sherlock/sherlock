@@ -6,7 +6,7 @@ import os
 import time
 import typing
 from collections.abc import Iterator
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import kubernetes.client
 import kubernetes.client.exceptions
@@ -306,10 +306,10 @@ class TestKubernetesLockIntegration:
     @patch("sherlock.lock.uuid.uuid4")
     def test_acquire_owner_collision(
         self,
-        mock_uuid4: object,
+        mock_uuid4: MagicMock,
         k8s_client: kubernetes.client.CoordinationV1Api,
     ) -> None:
-        mock_uuid4.return_value = "fake-uuid"  # type: ignore[attr-defined]
+        mock_uuid4.return_value = "fake-uuid"
         lock = sherlock.KubernetesLock("test-lock", "default", expire=None)
         assert lock.acquire() is True
         assert lock.acquire(blocking=False) is False

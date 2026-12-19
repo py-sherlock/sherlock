@@ -50,13 +50,13 @@ class TestBaseLock:
 
     def test_acquire_blocking_and_non_blocking(self) -> None:
         lock = sherlock.BaseLock("123")
-        lock._acquire = Mock(return_value=True)  # type: ignore[method-assign]
+        lock._acquire = Mock(return_value=True)
         assert lock.acquire(blocking=True) is True
         assert lock.acquire(blocking=False) is True
 
     def test_acquire_obeys_timeout_and_retry_interval(self) -> None:
         lock = sherlock.BaseLock("123", timeout=0.5, retry_interval=0.1)
-        lock._acquire = Mock(return_value=False)  # type: ignore[method-assign]
+        lock._acquire = Mock(return_value=False)
         now = [0.0]
 
         def fake_monotonic() -> float:
@@ -77,15 +77,15 @@ class TestBaseLock:
 
     def test_acquire_with_zero_timeout_tries_once(self) -> None:
         lock = sherlock.BaseLock("123", timeout=0, retry_interval=0.1)
-        lock._acquire = Mock(return_value=False)  # type: ignore[method-assign]
+        lock._acquire = Mock(return_value=False)
         with pytest.raises(sherlock.LockTimeoutException):
             lock.acquire()
         assert lock._acquire.call_count == 1
 
     def test_context_manager_acquires_and_releases(self) -> None:
         lock = sherlock.BaseLock("123")
-        lock._acquire = Mock(return_value=True)  # type: ignore[method-assign]
-        lock._release = Mock()  # type: ignore[method-assign]
+        lock._acquire = Mock(return_value=True)
+        lock._release = Mock()
 
         with lock as acquired:
             assert acquired is lock
@@ -96,7 +96,7 @@ class TestBaseLock:
     def test_deleting_lock_object_releases_lock(self) -> None:
         lock = sherlock.BaseLock("123")
         release_func = Mock()
-        lock.release = release_func  # type: ignore[method-assign]
+        lock.release = release_func
         del lock
         assert release_func.called
 

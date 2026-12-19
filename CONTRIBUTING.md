@@ -32,7 +32,7 @@ Sherlock uses [uv](https://docs.astral.sh/uv/) for dependency management (and op
 
 - **Type checking:**
   ```bash
-  uv run mypy src
+  uv run ty check src tests
   ```
 
 - **Unit tests** (no external services required):
@@ -58,5 +58,5 @@ Sherlock uses [uv](https://docs.astral.sh/uv/) for dependency management (and op
 
 - Keep pull requests focused on a single concern with clear, descriptive commit messages.
 - Include unit tests (and integration tests where applicable) for bug fixes and new features.
-- Ensure `ruff`, `mypy`, `pytest`, and `mkdocs build --strict` pass before requesting review.
+- Ensure `ruff`, `ty`, `pytest`, and `mkdocs build --strict` pass before requesting review.
 - Update `CHANGELOG.md` when introducing user-facing changes.

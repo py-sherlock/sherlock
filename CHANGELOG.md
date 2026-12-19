@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Support `redis>=5.0`, `kubernetes>=28.0`, `filelock>=3.12`, and `pylibmc>=1.8.0` ([#75](https://github.com/py-sherlock/sherlock/issues/75)).
-- Full PEP 484/561 type annotations and `py.typed` marker; strict `mypy` verification in CI.
+- Full PEP 484/561 type annotations and `py.typed` marker; `ty` type checking in CI.
 - Expose `sherlock.__version__` and `sherlock.BaseLock` at the package top level.
 - `compose.yaml` for local integration tests and GitHub Actions `services:` CI pipeline.
 - MkDocs Material + `mkdocstrings` documentation site.

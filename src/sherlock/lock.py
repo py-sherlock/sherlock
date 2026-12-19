@@ -430,7 +430,7 @@ class KubernetesLock(BaseLock):
                 raise ValueError(err_msg.format(attr))
 
         if self.client is None:
-            kubernetes.config.load_config()  # type: ignore[no-untyped-call]
+            kubernetes.config.load_config()
             self.client = kubernetes.client.CoordinationV1Api()
 
         self._owner: str | None = None
