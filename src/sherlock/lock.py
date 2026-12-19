@@ -28,7 +28,9 @@ __all__ = [
     "FileLock",
     "KubernetesLock",
     "Lock",
+    "LockBackendException",
     "LockException",
+    "LockNotOwnedException",
     "LockTimeoutException",
     "MCLock",
     "RedisLock",
@@ -39,11 +41,23 @@ _RFC_1123_DNS_LABEL = re.compile(r"^(?![0-9]+$)(?!-)[a-zA-Z0-9-]{1,63}(?<!-)$")
 
 
 class LockException(Exception):
-    """Generic exception for lock errors."""
+    """Generic base exception for Sherlock lock errors."""
+
+
+class LockBackendException(LockException):
+    """Raised when a backend or transport error leaves a lock operation indeterminate.
+
+    The underlying client/OS exception is chained as ``__cause__``. Callers
+    must treat ownership as uncertain and stop relying on the lock.
+    """
+
+
+class LockNotOwnedException(LockException):
+    """Raised when an operation requires ownership that this instance does not hold."""
 
 
 class LockTimeoutException(Exception):
-    """Raised whenever a timeout elapses while trying to acquire a lock."""
+    """Raised whenever the local polling budget elapses while acquiring a lock."""
 
 
 class BaseLock:
@@ -81,7 +95,11 @@ class BaseLock:
         raise NotImplementedError("Must be implemented in the sub-class.")
 
     def locked(self) -> bool:
-        """Return whether the lock is currently held."""
+        """Return whether the lock is currently held.
+
+        Raises:
+            LockBackendException: If a backend or transport error occurs.
+        """
         return self._locked
 
     def _acquire(self) -> bool:
@@ -100,6 +118,8 @@ class BaseLock:
 
         Raises:
             LockTimeoutException: If `blocking=True` and the timeout elapses.
+            LockBackendException: If a backend or transport error leaves the
+                acquisition outcome indeterminate.
         """
         if blocking is True:
             deadline = time.monotonic() + self.timeout
@@ -121,7 +141,14 @@ class BaseLock:
         raise NotImplementedError("Must be implemented in the sub-class.")
 
     def release(self) -> None:
-        """Release an acquired lock."""
+        """Release an acquired lock.
+
+        Raises:
+            LockNotOwnedException: If the lock is not currently owned by this
+                instance.
+            LockBackendException: If a backend or transport error leaves the
+                release outcome indeterminate.
+        """
         self._release()
 
     def _renew(self) -> bool:
@@ -134,6 +161,12 @@ class BaseLock:
         Returns:
             `True` if the lock was successfully renewed, `False` if it has
             expired or is now held by another owner.
+
+        Raises:
+            LockNotOwnedException: If called before acquiring or after
+                releasing the lock.
+            LockBackendException: If a backend or transport error leaves the
+                renewal outcome indeterminate.
         """
         return self._renew()
 
@@ -253,8 +286,11 @@ class _RedisProtocolLock(BaseLock):
     return result
     """
 
-    def _register_scripts(self) -> None:
+    def _register_scripts(
+        self, backend_errors: tuple[type[BaseException], ...]
+    ) -> None:
         self._owner: str | None = None
+        self._backend_errors = backend_errors
         self._acquire_func = self.client.register_script(self._acquire_script)
         self._release_func = self.client.register_script(self._release_script)
         self._renew_func = self.client.register_script(self._renew_script)
@@ -268,17 +304,26 @@ class _RedisProtocolLock(BaseLock):
     def _acquire(self) -> bool:
         owner = str(uuid.uuid4())
         expire = -1 if self.expire is None else self.expire
-        if self._acquire_func(keys=[self._key_name], args=[owner, expire]) != 1:
+        try:
+            acquired = self._acquire_func(keys=[self._key_name], args=[owner, expire])
+        except self._backend_errors as exc:
+            raise LockBackendException("Backend error while acquiring lock.") from exc
+        if acquired != 1:
             return False
         self._owner = owner
         return True
 
     def _release(self) -> None:
         if self._owner is None:
-            raise LockException("Lock was not set by this process.")
+            raise LockNotOwnedException("Lock was not set by this process.")
 
-        if self._release_func(keys=[self._key_name], args=[self._owner]) != 1:
-            raise LockException(
+        try:
+            released = self._release_func(keys=[self._key_name], args=[self._owner])
+        except self._backend_errors as exc:
+            raise LockBackendException("Backend error while releasing lock.") from exc
+
+        if released != 1:
+            raise LockNotOwnedException(
                 "Lock could not be released because it was "
                 "not acquired by this instance."
             )
@@ -287,16 +332,23 @@ class _RedisProtocolLock(BaseLock):
 
     def _renew(self) -> bool:
         if self._owner is None:
-            raise LockException("Lock was not set by this process.")
+            raise LockNotOwnedException("Lock was not set by this process.")
 
         expire = -1 if self.expire is None else self.expire
-        return bool(
-            self._renew_func(keys=[self._key_name], args=[self._owner, expire]) == 1
-        )
+        try:
+            renewed = self._renew_func(
+                keys=[self._key_name], args=[self._owner, expire]
+            )
+        except self._backend_errors as exc:
+            raise LockBackendException("Backend error while renewing lock.") from exc
+        return bool(renewed == 1)
 
     @property
     def _locked(self) -> bool:
-        return self.client.get(self._key_name) is not None
+        try:
+            return self.client.get(self._key_name) is not None
+        except self._backend_errors as exc:
+            raise LockBackendException("Backend error while checking lock.") from exc
 
 
 class RedisLock(_RedisProtocolLock):
@@ -317,7 +369,7 @@ class RedisLock(_RedisProtocolLock):
         if self.client is None:
             self.client = redis.Redis(host="localhost", port=6379, db=0)
 
-        self._register_scripts()
+        self._register_scripts((redis.RedisError,))
 
 
 class ValkeyLock(_RedisProtocolLock):
@@ -340,7 +392,7 @@ class ValkeyLock(_RedisProtocolLock):
         if self.client is None:
             self.client = valkey.Valkey(host="localhost", port=6379, db=0)
 
-        self._register_scripts()
+        self._register_scripts((valkey.ValkeyError,))
 
 
 class MCLock(BaseLock):
@@ -364,6 +416,7 @@ class MCLock(BaseLock):
             self.client = pylibmc.Client(["localhost"], binary=True)
 
         self._owner: str | None = None
+        self._backend_errors: tuple[type[BaseException], ...] = (pylibmc.Error,)
 
     @property
     def _key_name(self) -> str:
@@ -377,46 +430,72 @@ class MCLock(BaseLock):
         if self.expire is not None:
             args.append(int(self.expire))
 
-        if self.client.add(*args) is True:
+        try:
+            added = self.client.add(*args)
+        except self._backend_errors as exc:
+            raise LockBackendException("Backend error while acquiring lock.") from exc
+
+        if added is True:
             self._owner = owner
             return True
         return False
 
     def _release(self) -> None:
         if self._owner is None:
-            raise LockException("Lock was not set by this process.")
+            raise LockNotOwnedException("Lock was not set by this process.")
 
-        resp = self.client.get(self._key_name)
+        try:
+            resp = self.client.get(self._key_name)
+        except self._backend_errors as exc:
+            raise LockBackendException("Backend error while releasing lock.") from exc
+
         if resp is not None:
             if resp == self._owner:
-                self.client.delete(self._key_name)
+                try:
+                    self.client.delete(self._key_name)
+                except self._backend_errors as exc:
+                    raise LockBackendException(
+                        "Backend error while releasing lock."
+                    ) from exc
                 self._owner = None
             else:
-                raise LockException(
+                raise LockNotOwnedException(
                     "Lock could not be released because it "
                     "was not acquired by this instance."
                 )
         else:
-            raise LockException(
+            raise LockNotOwnedException(
                 "Lock could not be released as it has not been acquired."
             )
 
     def _renew(self) -> bool:
         if self._owner is None:
-            raise LockException("Lock was not set by this process.")
+            raise LockNotOwnedException("Lock was not set by this process.")
 
-        resp = self.client.get(self._key_name)
+        try:
+            resp = self.client.get(self._key_name)
+        except self._backend_errors as exc:
+            raise LockBackendException("Backend error while renewing lock.") from exc
+
         if resp is not None and resp == self._owner:
             args: list[Any] = [self._key_name, self._owner]
             if self.expire is not None:
                 args.append(int(self.expire))
-            self.client.set(*args)
+            try:
+                self.client.set(*args)
+            except self._backend_errors as exc:
+                raise LockBackendException(
+                    "Backend error while renewing lock."
+                ) from exc
             return True
         return False
 
     @property
     def _locked(self) -> bool:
-        return self.client.get(self._key_name) is not None
+        try:
+            return self.client.get(self._key_name) is not None
+        except self._backend_errors as exc:
+            raise LockBackendException("Backend error while checking lock.") from exc
 
 
 class KubernetesLock(BaseLock):
@@ -465,7 +544,26 @@ class KubernetesLock(BaseLock):
             kubernetes.config.load_config()
             self.client = kubernetes.client.CoordinationV1Api()
 
+        backend_errors: list[type[BaseException]] = [
+            kubernetes.client.exceptions.OpenApiException,
+            OSError,
+        ]
+        try:
+            urllib3_exceptions = importlib.import_module("urllib3.exceptions")
+        except ImportError:
+            pass
+        else:
+            backend_errors.append(urllib3_exceptions.HTTPError)
+        self._backend_errors: tuple[type[BaseException], ...] = tuple(backend_errors)
         self._owner: str | None = None
+
+    @staticmethod
+    def _is_conflict(exc: kubernetes.client.exceptions.ApiException) -> bool:
+        return exc.status == 409 or exc.reason == "Conflict"
+
+    @staticmethod
+    def _is_not_found(exc: kubernetes.client.exceptions.ApiException) -> bool:
+        return exc.status == 404 or exc.reason == "Not Found"
 
     @property
     def _key_name(self) -> str:
@@ -514,9 +612,11 @@ class KubernetesLock(BaseLock):
             )
             return lease
         except kubernetes.client.exceptions.ApiException as exc:
-            if exc.reason == "Conflict":
+            if self._is_conflict(exc):
                 return None
-            raise LockException("Failed to create Lock.") from exc
+            raise LockBackendException("Failed to create Lock.") from exc
+        except self._backend_errors as exc:
+            raise LockBackendException("Failed to create Lock.") from exc
 
     def _get_lease(self) -> kubernetes.client.V1Lease | None:
         try:
@@ -526,9 +626,11 @@ class KubernetesLock(BaseLock):
             )
             return lease
         except kubernetes.client.exceptions.ApiException as exc:
-            if exc.reason == "Not Found":
+            if self._is_not_found(exc):
                 return None
-            raise LockException("Failed to read Lock.") from exc
+            raise LockBackendException("Failed to read Lock.") from exc
+        except self._backend_errors as exc:
+            raise LockBackendException("Failed to read Lock.") from exc
 
     def _replace_lease(
         self, lease: kubernetes.client.V1Lease
@@ -541,9 +643,11 @@ class KubernetesLock(BaseLock):
             )
             return replaced
         except kubernetes.client.exceptions.ApiException as exc:
-            if exc.reason == "Conflict":
+            if self._is_conflict(exc):
                 return None
-            raise LockException("Failed to update Lock.") from exc
+            raise LockBackendException("Failed to update Lock.") from exc
+        except self._backend_errors as exc:
+            raise LockBackendException("Failed to update Lock.") from exc
 
     def _delete_lease(self, lease: kubernetes.client.V1Lease) -> None:
         resource_version = (
@@ -560,9 +664,11 @@ class KubernetesLock(BaseLock):
                 ),
             )
         except kubernetes.client.exceptions.ApiException as exc:
-            if exc.reason == "Not Found":
+            if self._is_not_found(exc):
                 return None
-            raise LockException("Failed to release Lock.") from exc
+            raise LockBackendException("Failed to release Lock.") from exc
+        except self._backend_errors as exc:
+            raise LockBackendException("Failed to release Lock.") from exc
 
     def _now(self) -> datetime.datetime:
         return datetime.datetime.now(tz=datetime.UTC)
@@ -603,7 +709,7 @@ class KubernetesLock(BaseLock):
 
     def _release(self) -> None:
         if self._owner is None:
-            raise LockException("Lock was not set by this process.")
+            raise LockNotOwnedException("Lock was not set by this process.")
 
         lease = self._get_lease()
         if (
@@ -616,7 +722,7 @@ class KubernetesLock(BaseLock):
 
     def _renew(self) -> bool:
         if self._owner is None:
-            raise LockException("Lock was not set by this process.")
+            raise LockNotOwnedException("Lock was not set by this process.")
 
         lease = self._get_lease()
         if (
@@ -734,56 +840,68 @@ class FileLock(BaseLock):
     def _acquire(self) -> bool:
         owner = str(uuid.uuid4())
 
-        with self._lock_file:
-            if self._data_file.exists():
-                data = json.loads(self._data_file.read_text())
+        try:
+            with self._lock_file:
+                if self._data_file.exists():
+                    data = json.loads(self._data_file.read_text())
 
-                now = self._now()
-                if owner != data["owner"]:
-                    if not self._has_expired(data, now):
+                    now = self._now()
+                    if owner != data["owner"]:
+                        if not self._has_expired(data, now):
+                            return False
+                        data = {"owner": owner, "expiry_time": self._expiry_time()}
+                    else:
                         return False
-                    data = {"owner": owner, "expiry_time": self._expiry_time()}
                 else:
-                    return False
-            else:
-                data = {"owner": owner, "expiry_time": self._expiry_time()}
+                    data = {"owner": owner, "expiry_time": self._expiry_time()}
 
-            self._write_data(data)
-            self._owner = owner
-            return True
+                self._write_data(data)
+                self._owner = owner
+                return True
+        except (OSError, filelock.Timeout, json.JSONDecodeError) as exc:
+            raise LockBackendException("Backend error while acquiring lock.") from exc
 
     def _release(self) -> None:
         if self._owner is None:
-            raise LockException("Lock was not set by this process.")
+            raise LockNotOwnedException("Lock was not set by this process.")
 
-        with self._lock_file:
-            if self._data_file.exists():
-                data = json.loads(self._data_file.read_text())
-                if self._owner == data["owner"]:
-                    self._data_file.unlink()
+        try:
+            with self._lock_file:
+                if self._data_file.exists():
+                    data = json.loads(self._data_file.read_text())
+                    if self._owner == data["owner"]:
+                        self._data_file.unlink()
+        except (OSError, filelock.Timeout, json.JSONDecodeError) as exc:
+            raise LockBackendException("Backend error while releasing lock.") from exc
         self._owner = None
 
     def _renew(self) -> bool:
         if self._owner is None:
-            raise LockException("Lock was not set by this process.")
+            raise LockNotOwnedException("Lock was not set by this process.")
 
-        with self._lock_file:
-            if self._data_file.exists():
-                data = json.loads(self._data_file.read_text())
-                now = self._now()
-                if self._owner == data["owner"]:
-                    if self._has_expired(data, now):
-                        return False
-                    data["expiry_time"] = self._expiry_time()
-                    self._write_data(data)
-                    return True
+        try:
+            with self._lock_file:
+                if self._data_file.exists():
+                    data = json.loads(self._data_file.read_text())
+                    now = self._now()
+                    if self._owner == data["owner"]:
+                        if self._has_expired(data, now):
+                            return False
+                        data["expiry_time"] = self._expiry_time()
+                        self._write_data(data)
+                        return True
+        except (OSError, filelock.Timeout, json.JSONDecodeError) as exc:
+            raise LockBackendException("Backend error while renewing lock.") from exc
         return False
 
     @property
     def _locked(self) -> bool:
-        with self._lock_file:
-            if not self._data_file.exists():
-                return False
-            data = json.loads(self._data_file.read_text())
+        try:
+            with self._lock_file:
+                if not self._data_file.exists():
+                    return False
+                data = json.loads(self._data_file.read_text())
+        except (OSError, filelock.Timeout, json.JSONDecodeError) as exc:
+            raise LockBackendException("Backend error while checking lock.") from exc
 
         return not self._has_expired(data, self._now())

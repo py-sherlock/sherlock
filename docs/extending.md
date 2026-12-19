@@ -6,10 +6,10 @@ You can add support for any custom datastore by subclassing `sherlock.BaseLock` 
 
 Implement four methods on your `BaseLock` subclass:
 
-- `_acquire(self) -> bool` — Non-blocking attempt to acquire the lock.
-- `_release(self) -> None` — Release the lock if held by this instance (otherwise raise `LockException`).
-- `_renew(self) -> bool` — Extend the lock's expiration if still held by this instance.
-- `_locked` (property returning `bool`) — Return whether the lock is currently held.
+- `_acquire(self) -> bool` — Non-blocking attempt to acquire the lock. Wrap backend/transport failures in `LockBackendException`.
+- `_release(self) -> None` — Release the lock if held by this instance (otherwise raise `LockNotOwnedException`, or `LockBackendException` on backend/transport failures).
+- `_renew(self) -> bool` — Extend the lock's expiration if still held by this instance (raise `LockNotOwnedException` if not currently owned, or `LockBackendException` on backend/transport failures).
+- `_locked` (property returning `bool`) — Return whether the lock is currently held (raise `LockBackendException` on backend/transport failures).
 
 `BaseLock` automatically provides blocking retries with `timeout`/`retry_interval`, `acquire()`, `release()`, `renew()`, `locked()`, and `with` context manager support.
 
@@ -18,7 +18,7 @@ import uuid
 from typing import Any
 
 import sherlock
-from sherlock import BaseLock, LockException
+from sherlock import BaseLock, LockNotOwnedException
 
 
 class InMemoryStore:
@@ -60,15 +60,16 @@ class InMemoryLock(BaseLock):
 
     def _release(self) -> None:
         if self._owner is None:
-            raise LockException("Lock was not set by this process.")
+            raise LockNotOwnedException("Lock was not set by this process.")
         if self.client.get(self._key_name) != self._owner:
-            raise LockException("Lock was not acquired by this instance.")
+            self._owner = None
+            raise LockNotOwnedException("Lock was not acquired by this instance.")
         self.client.delete(self._key_name)
         self._owner = None
 
     def _renew(self) -> bool:
         if self._owner is None:
-            raise LockException("Lock was not set by this process.")
+            raise LockNotOwnedException("Lock was not set by this process.")
         return self.client.get(self._key_name) == self._owner
 
     @property

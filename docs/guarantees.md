@@ -41,18 +41,18 @@ Sherlock's common API (`BaseLock` and all built-in backends) distinguishes betwe
 | `acquire(blocking=False)` | Returns `False` | **Confirmed contention.** Another owner held the lock when checked; this instance did not acquire it. | Do not start work; skip or retry later. |
 | `acquire(blocking=True)` | Returns `True` | **Confirmed acquisition.** Note that `self.timeout` is a **local polling budget**, not a hard wall-clock cancellation deadline for an in-flight backend call: if a slow backend request succeeds after `self.timeout` has elapsed, `acquire()` still returns `True`. Configure socket/request timeouts separately on the backend client. | Safe to start work (check remaining lease margin if acquisition took unusually long). |
 | `acquire(blocking=True)` | Raises `LockTimeoutException` | **Local polling budget exhausted.** `self.timeout` elapsed without a confirmed acquisition. | Do not start work; backoff or fail the job. |
-| `acquire(...)` | Raises backend / transport exception *(e.g. `RedisError`, `ValkeyError`, `pylibmc.Error`, `LockException` wrapping `ApiException`, `OSError`)* | **Indeterminate outcome.** The request may have timed out *after* the backend already created or updated the lock. | Do not start work. Ownership is uncertain; allow `expire` to elapse before retrying. |
+| `acquire(...)` | Raises `LockBackendException` | **Indeterminate outcome.** A backend, network, API, or filesystem error occurred (chained as `__cause__`); the backend may have applied the lock before the response was lost. | Do not start work. Ownership is uncertain; allow `expire` to elapse before retrying. |
 | `renew()` | Returns `True` | **Confirmed renewal.** This instance still owned the lock and its expiry was extended. | Safe to continue work. |
 | `renew()` | Returns `False` | **Renewal failed.** The backend did not extend the lease (for example, the lock expired, was replaced by a successor, or failed an optimistic-concurrency conflict check). | **Stop relying on the lock immediately.** Abort or avoid further protected work. |
-| `renew()` | Raises `LockException` (`"Lock was not set by this process."`) | **Programming error.** Called before `acquire()` succeeded or after `release()`. | Fix caller lifecycle. |
-| `renew()` | Raises backend / transport exception | **Indeterminate outcome.** Renewal may or may not have been applied by the backend. | **Stop relying on the lock.** Assume ownership may expire; abort or guard downstream writes. |
+| `renew()` | Raises `LockNotOwnedException` | **Programming error.** Called before `acquire()` succeeded or after `release()`. | Fix caller lifecycle. |
+| `renew()` | Raises `LockBackendException` | **Indeterminate outcome.** Renewal may or may not have been applied by the backend (underlying error chained as `__cause__`). | **Stop relying on the lock.** Assume ownership may expire; abort or guard downstream writes. |
 | `release()` | Returns `None` | **Released (or already absent/replaced on Kubernetes / FileLock when detected on read).** `self._owner` is cleared. | Lock is no longer held by this instance. |
-| `release()` | Raises `LockException` | **Not held by this instance** (never acquired, already released, or expired/replaced on Redis, Valkey, or Memcached), or a Kubernetes `delete` precondition (`Conflict`) / API failure occurred. | Log/investigate if unexpected; do not assume the lock was still yours before `release()`. |
-| `release()` | Raises backend / transport exception | **Indeterminate outcome.** The backend may or may not have removed the lock. | Allow `expire` to clear the lock automatically (ensure `expire` is not `None`). |
+| `release()` | Raises `LockNotOwnedException` | **Not held by this instance** (never acquired, already released, or expired/replaced on Redis, Valkey, or Memcached). | Log/investigate if unexpected; do not assume the lock was still yours before `release()`. |
+| `release()` | Raises `LockBackendException` | **Indeterminate outcome** (backend/transport/API/filesystem error, or Kubernetes `delete` precondition `Conflict` / API failure). | Allow `expire` to clear the lock automatically (ensure `expire` is not `None`). |
 
-!!! note "Timeouts and backend exceptions"
+!!! note "Timeouts and exception hierarchy"
     - `timeout` in `sherlock.configure()` / `Lock(..., timeout=...)` bounds how long Sherlock keeps *retrying* failed non-blocking acquire attempts; it does **not** interrupt a hung backend socket call. Always configure client-level socket/request timeouts (e.g. `socket_timeout` on `redis.Redis` / `valkey.Valkey`, `_request_timeout` on Kubernetes, etc.).
-    - In `v0.5.0`, backend client exceptions (`redis.RedisError`, `valkey.ValkeyError`, `pylibmc.Error`, `OSError`, etc.) propagate directly, while unexpected Kubernetes API errors are wrapped in `LockException` with `__cause__` set to the underlying `ApiException`.
+    - Both `LockBackendException` and `LockNotOwnedException` subclass `LockException`, preserving backwards compatibility with `except LockException:` while allowing callers to catch indeterminate backend failures (`LockBackendException`) independently of ownership errors (`LockNotOwnedException`).
 
 ---
 
@@ -134,7 +134,12 @@ No distributed lock is stronger than the datastore and topology backing it. Topo
 
 ```python
 import redis
-from sherlock import LockException, LockTimeoutException, RedisLock
+from sherlock import (
+    LockBackendException,
+    LockNotOwnedException,
+    LockTimeoutException,
+    RedisLock,
+)
 
 client = redis.Redis(
     host="localhost",
@@ -149,8 +154,8 @@ try:
 except LockTimeoutException:
     # Local polling budget exhausted without acquisition. Safe to skip/retry later.
     return
-except redis.RedisError:
-    # Indeterminate: Redis may have applied SETNX before the error.
+except LockBackendException:
+    # Indeterminate: backend may have applied SETNX before the error.
     # Do NOT start work; let the 30s lease expire before retrying.
     raise
 
@@ -161,13 +166,13 @@ try:
             if not lock.renew():
                 # Renewal failed: stop relying on the lock immediately.
                 return
-        except redis.RedisError:
+        except LockBackendException:
             # Indeterminate renewal: stop relying on the lock immediately.
             return
 finally:
     try:
         lock.release()
-    except (LockException, redis.RedisError):
+    except (LockNotOwnedException, LockBackendException):
         # Ownership was already lost or release outcome is unknown;
         # the 30s TTL ensures eventual cleanup.
         pass

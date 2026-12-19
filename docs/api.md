@@ -14,6 +14,10 @@
 
 ::: sherlock.LockException
 
+::: sherlock.LockBackendException
+
+::: sherlock.LockNotOwnedException
+
 ::: sherlock.LockTimeoutException
 
 ## Lock Classes
