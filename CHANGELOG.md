@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.0] - Unreleased
+## [0.5.0] - 2026-12-19
 
 ### Breaking Changes
 
@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Support `redis>=5.0`, `kubernetes>=28.0`, `filelock>=3.12`, and `pylibmc>=1.8.0` ([#75](https://github.com/py-sherlock/sherlock/issues/75)).
 - Full PEP 484/561 type annotations and `py.typed` marker; `ty` type checking in CI.
 - Expose `sherlock.__version__` and `sherlock.BaseLock` at the package top level.
-- `compose.yaml` for local integration tests and GitHub Actions `services:` CI pipeline.
+- `compose.yaml` for local integration tests and GitHub Actions `services:` CI pipeline (including free-threaded Python `3.14t` and `3.15t` unit tests).
 - MkDocs Material + `mkdocstrings` documentation site.
 
 ### Fixed
