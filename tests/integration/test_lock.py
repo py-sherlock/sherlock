@@ -14,16 +14,20 @@ import kubernetes.client
 import kubernetes.client.exceptions
 import kubernetes.config
 import pylibmc
+import pytest
 import redis
 
 import sherlock
+
+pytestmark = pytest.mark.integration
 
 
 class TestRedisLock(unittest.TestCase):
     def setUp(self):
         try:
-            self.client = redis.StrictRedis(
-                host=os.getenv("REDIS_HOST", "redis"),
+            self.client = redis.Redis(
+                host=os.getenv("REDIS_HOST", "127.0.0.1"),
+                port=int(os.getenv("REDIS_PORT", "6379")),
             )
         except Exception as err:
             print(str(err))
@@ -144,8 +148,10 @@ class TestRedisLock(unittest.TestCase):
 
 class TestMCLock(unittest.TestCase):
     def setUp(self):
+        host = os.getenv("MEMCACHED_HOST", "127.0.0.1")
+        port = os.getenv("MEMCACHED_PORT", "11211")
         self.client = pylibmc.Client(
-            [os.getenv("MEMCACHED_HOST", "memcached")],
+            [f"{host}:{port}"],
             binary=True,
         )
         self.lock_name = "test_lock"
