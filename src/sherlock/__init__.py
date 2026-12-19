@@ -288,14 +288,19 @@ class _Configuration:
 def configure(**kwargs: Any) -> None:
     """Set global default configuration for Sherlock.
 
-    Args:
-        backend: Global backend choice from `sherlock.backends` (used by `Lock`).
-        client: Global backend client instance (used by `Lock`). If `backend` is
-            not set, Sherlock infers the backend from the client's type.
-        namespace: Optional namespace prefix for lock keys.
-        expire: Default lock expiration time in seconds, or `None` for no expiry.
-        timeout: Default timeout in seconds when acquiring a blocking lock.
-        retry_interval: Default sleep interval in seconds between acquire retries.
+    Keyword Args:
+        backend (BackendSpec): Global backend choice from `sherlock.backends`
+            (used by `Lock`).
+        client (Any): Global backend client instance (used by `Lock`). If
+            `backend` is not set, Sherlock infers the backend from the client's
+            type.
+        namespace (str | None): Optional namespace prefix for lock keys.
+        expire (float | None): Default lock expiration time in seconds, or
+            `None` for no expiry.
+        timeout (float): Default timeout in seconds when acquiring a blocking
+            lock.
+        retry_interval (float): Default sleep interval in seconds between
+            acquire retries.
 
     Raises:
         AttributeError: If an unknown configuration key is provided.

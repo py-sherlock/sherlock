@@ -22,3 +22,9 @@ run = "uv run pytest -m 'not integration'"
 
 [tasks.test-integration]
 run = "uv run pytest -m integration"
+
+[tasks.docs]
+run = "uv run mkdocs build --strict"
+
+[tasks.docs-serve]
+run = "uv run mkdocs serve"

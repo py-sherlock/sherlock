@@ -1,0 +1,71 @@
+# Backends
+
+Sherlock supports four built-in backends via optional extras.
+
+## Redis (`RedisLock`)
+
+- **Extra:** `sherlock[redis]` (`redis>=5.0`)
+- **Backend constant:** `sherlock.backends.REDIS`
+- **Default client:** `redis.Redis(host="localhost", port=6379, db=0)`
+
+`RedisLock` uses atomic Lua scripts (`SETNX`/`EXPIRE`, owner-checked `DEL`, and owner-checked `EXPIRE`/`PERSIST`) and is compatible with Redis Cluster via `KEYS`/`ARGV`.
+
+```python
+import redis
+from sherlock import RedisLock
+
+client = redis.Redis(host="localhost", port=6379, db=0)
+with RedisLock("my_lock", client=client, namespace="app", expire=30):
+    ...
+```
+
+## Memcached (`MCLock`)
+
+- **Extra:** `sherlock[memcached]` (`pylibmc>=1.8.0`)
+- **Backend constant:** `sherlock.backends.MEMCACHED`
+- **Default client:** `pylibmc.Client(["localhost"], binary=True)`
+
+`MCLock` uses Memcached's atomic `add` for acquisition, owner-verified `delete` for release, and `set` for renewal. Pre-built `pylibmc` wheels bundle `libmemcached` on Linux and macOS (Python 3.11+); pass `host:port` strings in the server list for custom ports.
+
+```python
+import pylibmc
+from sherlock import MCLock
+
+client = pylibmc.Client(["localhost:11211"], binary=True)
+with MCLock("my_lock", client=client, expire=30):
+    ...
+```
+
+## Kubernetes Leases (`KubernetesLock`)
+
+- **Extra:** `sherlock[kubernetes]` (`kubernetes>=28.0`)
+- **Backend constant:** `sherlock.backends.KUBERNETES`
+- **Default client:** `kubernetes.client.CoordinationV1Api()` (loaded via `kubernetes.config.load_config()`)
+
+`KubernetesLock` stores locks as `coordination.k8s.io/v1` `Lease` objects and uses optimistic concurrency via `.metadata.resource_version`.
+
+!!! note "RFC 1123 Naming"
+    `lock_name`, `k8s_namespace`, and `namespace` must each be valid RFC 1123 DNS labels (lowercase/uppercase alphanumeric characters and `-`, 1–63 characters, not starting/ending with `-`, not purely numeric).
+
+```python
+from sherlock import KubernetesLock
+
+with KubernetesLock("my-lock", k8s_namespace="default", expire=30):
+    ...
+```
+
+## Filesystem (`FileLock`)
+
+- **Extra:** `sherlock[filelock]` (`filelock>=3.12`)
+- **Backend constant:** `sherlock.backends.FILE`
+- **Default client:** `pathlib.Path(tempfile.gettempdir()) / "sherlock"`
+
+`FileLock` coordinates processes on the same host (or shared filesystem supporting advisory locks) using a `.lock` mutex file paired with a `.json` metadata file storing owner and UTC expiry timestamps.
+
+```python
+from pathlib import Path
+from sherlock import FileLock
+
+with FileLock("my_lock", client=Path("/var/run/my_app"), expire=30):
+    ...
+```
