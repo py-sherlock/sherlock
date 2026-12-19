@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
-- Drop support for Python `< 3.11` (now supports Python 3.11–3.14).
+- Drop support for Python `< 3.11` (now supports Python 3.11–3.15).
 - Drop `EtcdLock` backend and `etcd` extra (`python-etcd` only supported the deprecated etcd v2 API).
 - Change default `FileLock` directory from hardcoded `/tmp/sherlock` to `Path(tempfile.gettempdir()) / "sherlock"` and store lock/data files as `<key>.lock` / `<key>.json` rather than using `.with_suffix()`.
 
