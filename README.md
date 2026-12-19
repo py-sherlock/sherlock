@@ -91,7 +91,7 @@ file_lock = FileLock("my_file_lock")
 
 ## Documentation
 
-Full documentation (configuration, backend details, extending Sherlock, and API reference) is available at [py-sherlock.github.io/sherlock](https://py-sherlock.github.io/sherlock/).
+Full documentation (configuration, backend details, [guarantees & API contract](https://py-sherlock.github.io/sherlock/guarantees/), extending Sherlock, and API reference) is available at [py-sherlock.github.io/sherlock](https://py-sherlock.github.io/sherlock/).
 
 ## Development & Testing
 

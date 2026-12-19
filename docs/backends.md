@@ -1,6 +1,6 @@
 # Backends
 
-Sherlock supports five built-in backends via optional extras.
+Sherlock supports five built-in backends via optional extras. For a detailed comparison of exclusivity, failover behavior, atomicity, crash recovery clocks, and fencing limitations across topologies, see [Guarantees & API Contract](guarantees.md).
 
 ## Redis (`RedisLock`)
 
