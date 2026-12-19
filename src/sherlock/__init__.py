@@ -228,6 +228,7 @@ Distributed Locking in Other Languages
 """  # noqa: disable=E501
 
 import pathlib
+import tempfile
 
 # Import important Lock classes
 from . import lock
@@ -308,18 +309,15 @@ class _Backends(object):
     except ImportError:
         pass
 
-    try:
-        FILE = {
-            "name": "FILE",
-            "library": "pathlib",
-            "client_class": pathlib.Path,
-            "lock_class": "FileLock",
-            "default_args": ("/tmp/sherlock",),
-            "default_kwargs": {},
-        }
-        _valid_backends.append(FILE)
-    except ImportError:
-        pass
+    FILE = {
+        "name": "FILE",
+        "library": "pathlib",
+        "client_class": pathlib.Path,
+        "lock_class": "FileLock",
+        "default_args": (pathlib.Path(tempfile.gettempdir()) / "sherlock",),
+        "default_kwargs": {},
+    }
+    _valid_backends.append(FILE)
 
     def register(
         self,

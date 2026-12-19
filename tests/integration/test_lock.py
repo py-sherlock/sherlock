@@ -6,6 +6,7 @@ import datetime
 import json
 import os
 import pathlib
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -502,12 +503,12 @@ class TestKubernetesLock(unittest.TestCase):
 
 class TestFileLock(unittest.TestCase):
     def setUp(self):
-        self.client = pathlib.Path("/tmp/sherlock")
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.client = pathlib.Path(self._tmpdir.name)
         self.lock_name = "test-lock"
-        self.k8s_namespace = "default"
 
     def _load_file(self, key_name):
-        with (self.client / key_name).with_suffix(".json").open("r") as f:
+        with (self.client / f"{key_name}.json").open("r") as f:
             return json.load(f)
 
     def test_acquire(self):
@@ -604,7 +605,7 @@ class TestFileLock(unittest.TestCase):
         file = self._load_file(self.lock_name)
         self.assertEqual(
             file["expiry_time"],
-            datetime.datetime.max.astimezone(datetime.timezone.utc).isoformat(),
+            datetime.datetime.max.replace(tzinfo=datetime.UTC).isoformat(),
         )
         self.assertTrue(lock.locked())
 
@@ -720,5 +721,4 @@ class TestFileLock(unittest.TestCase):
             lock.renew()
 
     def tearDown(self):
-        for file in self.client.iterdir():
-            file.unlink()
+        self._tmpdir.cleanup()

@@ -11,6 +11,7 @@ import importlib
 import json
 import pathlib
 import re
+import tempfile
 import time
 import typing
 import uuid
@@ -750,7 +751,7 @@ class KubernetesLock(BaseLock):
         return key
 
     def _expiry_time(self, lease: kubernetes.client.V1Lease) -> datetime.datetime:
-        expiry_time = datetime.datetime.min
+        expiry_time = datetime.datetime.min.replace(tzinfo=datetime.UTC)
         if (
             lease.spec.renew_time is not None
             and lease.spec.lease_duration_seconds is not None
@@ -759,8 +760,8 @@ class KubernetesLock(BaseLock):
                 seconds=lease.spec.lease_duration_seconds
             )
         elif lease.spec.lease_duration_seconds is None:
-            expiry_time = datetime.datetime.max
-        return expiry_time.astimezone(tz=datetime.timezone.utc)
+            expiry_time = datetime.datetime.max.replace(tzinfo=datetime.UTC)
+        return expiry_time.astimezone(tz=datetime.UTC)
 
     def _has_expired(
         self, lease: kubernetes.client.V1Lease, now: datetime.datetime
@@ -840,7 +841,7 @@ class KubernetesLock(BaseLock):
             raise LockException("Failed to release Lock.") from exc
 
     def _now(self) -> datetime.datetime:
-        return datetime.datetime.now(tz=datetime.timezone.utc)
+        return datetime.datetime.now(tz=datetime.UTC)
 
     def _acquire(self) -> bool:
         owner = str(uuid.uuid4())
@@ -897,6 +898,7 @@ class KubernetesLock(BaseLock):
             # The Lease object contains a `.metadata.resource_version` which
             # protects us from race conditions in deleting the Lease.
             self._delete_lease(lease)
+        self._owner = None
 
     def _renew(self) -> bool:
         if self._owner is None:
@@ -919,7 +921,7 @@ class KubernetesLock(BaseLock):
             if self._replace_lease(lease) is None:
                 # Someone else has modified the Lease before we renewed it so it
                 # must've expired.
-                raise False
+                return False
             return True
 
         return False
@@ -1004,14 +1006,12 @@ class FileLock(BaseLock):
         super().__init__(lock_name, **kwargs)
 
         if self.client is None:
-            self.client = pathlib.Path("/tmp/sherlock")
+            self.client = pathlib.Path(tempfile.gettempdir()) / "sherlock"
         self.client.mkdir(parents=True, exist_ok=True)
 
         self._owner: typing.Optional[str] = None
-        self._data_file = (self.client / self._key_name).with_suffix(".json")
-        self._lock_file = filelock.FileLock(
-            (self.client / self._key_name).with_suffix(".lock")
-        )
+        self._data_file = self.client / f"{self._key_name}.json"
+        self._lock_file = filelock.FileLock(self.client / f"{self._key_name}.lock")
 
     @property
     def _key_name(self):
@@ -1022,17 +1022,22 @@ class FileLock(BaseLock):
         return key
 
     def _now(self) -> datetime.datetime:
-        return datetime.datetime.now(tz=datetime.timezone.utc)
+        return datetime.datetime.now(tz=datetime.UTC)
 
     def _expiry_time(self) -> str:
-        expiry_time = datetime.datetime.max.astimezone(datetime.timezone.utc)
         if self.expire is not None:
             expiry_time = self._now() + datetime.timedelta(seconds=self.expire)
+        else:
+            expiry_time = datetime.datetime.max.replace(tzinfo=datetime.UTC)
         return expiry_time.isoformat()
 
     def _has_expired(self, data: dict, now: datetime.datetime) -> bool:
         expiry_time = datetime.datetime.fromisoformat(data["expiry_time"])
-        return now > expiry_time.astimezone(tz=datetime.timezone.utc)
+        if expiry_time.tzinfo is None:
+            expiry_time = expiry_time.replace(tzinfo=datetime.UTC)
+        else:
+            expiry_time = expiry_time.astimezone(tz=datetime.UTC)
+        return now > expiry_time
 
     def _acquire(self) -> bool:
         owner = str(uuid.uuid4())
@@ -1060,7 +1065,6 @@ class FileLock(BaseLock):
                 data = {"owner": owner, "expiry_time": self._expiry_time()}
 
             # Write new data back to file.
-            self._data_file.touch()
             self._data_file.write_text(json.dumps(data))
 
             # We succeeded in writing to the file so we now hold the lock.
@@ -1071,19 +1075,20 @@ class FileLock(BaseLock):
         if self._owner is None:
             raise LockException("Lock was not set by this process.")
 
-        if self._data_file.exists():
-            with self._lock_file:
+        with self._lock_file:
+            if self._data_file.exists():
                 data = json.loads(self._data_file.read_text())
 
                 if self._owner == data["owner"]:
                     self._data_file.unlink()
+        self._owner = None
 
     def _renew(self) -> bool:
         if self._owner is None:
             raise LockException("Lock was not set by this process.")
 
-        if self._data_file.exists():
-            with self._lock_file:
+        with self._lock_file:
+            if self._data_file.exists():
                 data = json.loads(self._data_file.read_text())
 
                 now = self._now()
@@ -1099,16 +1104,16 @@ class FileLock(BaseLock):
 
     @property
     def _locked(self):
-        if not self._data_file.exists():
-            # File doesn't exist so can't be locked.
-            return False
-
         with self._lock_file:
+            if not self._data_file.exists():
+                # File doesn't exist so can't be locked.
+                return False
+
             data = json.loads(self._data_file.read_text())
 
         if self._has_expired(data, self._now()):
             # File exists but has expired.
             return False
 
-        # Lease exists and has not expired.
+        # Lock exists and has not expired.
         return True
