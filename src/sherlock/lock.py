@@ -16,7 +16,6 @@ import typing
 import uuid
 
 if typing.TYPE_CHECKING:
-    import etcd
     import filelock
     import kubernetes
 
@@ -26,7 +25,6 @@ __all__ = [
     "LockException",
     "LockTimeoutException",
     "RedisLock",
-    "EtcdLock",
     "MCLock",
     "KubernetesLock",
     "FileLock",
@@ -462,7 +460,7 @@ class RedisLock(BaseLock):
         super(RedisLock, self).__init__(lock_name, **kwargs)
 
         if self.client is None:
-            self.client = redis.StrictRedis(host="localhost", port=6379, db=0)
+            self.client = redis.Redis(host="localhost", port=6379, db=0)
 
         self._owner = None
 
@@ -518,139 +516,6 @@ class RedisLock(BaseLock):
         if self.client.get(self._key_name) is None:
             return False
         return True
-
-
-class EtcdLock(BaseLock):
-    """
-    Implementation of lock with Etcd as the backend for synchronization.
-
-    Basic Usage:
-
-    >>> import etcd
-    >>> import sherlock
-    >>> from sherlock import EtcdLock
-    >>>
-    >>> # Global configuration of defaults
-    >>> sherlock.configure(expire=120, timeout=20)
-    >>>
-    >>> # Create a lock instance
-    >>> lock = EtcdLock('my_lock')
-    >>>
-    >>> # Acquire a lock in Etcd, global backend and client configuration need
-    >>> # not be configured since we are using a backend specific lock.
-    >>> lock.acquire()
-    True
-    >>>
-    >>> # Check if the lock has been acquired
-    >>> lock.locked()
-    True
-    >>>
-    >>> # Release the acquired lock
-    >>> lock.release()
-    >>>
-    >>> # Check if the lock has been acquired
-    >>> lock.locked()
-    False
-    >>>
-    >>> # Use this client object
-    >>> client = etcd.Client()
-    >>>
-    >>> # Create a lock instance with custom client object
-    >>> lock = EtcdLock('my_lock', client=client)
-    >>>
-    >>> # To override the defaults, just past the configurations as parameters
-    >>> lock = EtcdLock('my_lock', client=client, expire=1, timeout=5)
-    >>>
-    >>> # Acquire a lock using the with_statement
-    >>> with EtcdLock('my_lock') as lock:
-    ...     # do some stuff with your acquired resource
-    ...     pass
-    """
-
-    def __init__(self, lock_name, **kwargs):
-        """
-        :param str lock_name: name of the lock to uniquely identify the lock
-                              between processes.
-        :param str namespace: Optional namespace to namespace lock keys for
-                              your application in order to avoid conflicts.
-        :param float expire: set lock expiry time. If explicitly set to `None`,
-                             lock will not expire.
-        :param float timeout: set timeout to acquire lock
-        :param float retry_interval: set interval for trying acquiring lock
-                                     after the timeout interval has elapsed.
-        :param client: supported client object for the backend of your choice.
-        """
-        try:
-            globals()["etcd"] = importlib.import_module("etcd")
-        except ImportError as exc:
-            raise ImportError("Please install `sherlock` with `etcd` extras.") from exc
-
-        super(EtcdLock, self).__init__(lock_name, **kwargs)
-
-        if self.client is None:
-            self.client = etcd.Client()
-
-        self._owner = None
-
-    @property
-    def _key_name(self):
-        if self.namespace is not None:
-            return "/%s/%s" % (self.namespace, self.lock_name)
-        else:
-            return "/%s" % self.lock_name
-
-    def _acquire(self):
-        owner = str(uuid.uuid4())
-
-        try:
-            self.client.write(self._key_name, owner, prevExist=False, ttl=self.expire)
-            self._owner = owner
-        except etcd.EtcdAlreadyExist:
-            return False
-        else:
-            return True
-
-    def _release(self):
-        if self._owner is None:
-            raise LockException("Lock was not set by this process.")
-
-        try:
-            self.client.delete(self._key_name, prevValue=self._owner)
-            self._owner = None
-        except ValueError:
-            raise LockException(
-                "Lock could not be released because it "
-                "was not acquired by this instance."
-            )
-        except etcd.EtcdKeyNotFound:
-            raise LockException(
-                "Lock could not be released as it has not been acquired"
-            )
-
-    def _renew(self) -> bool:
-        if self._owner is None:
-            raise LockException("Lock was not set by this process.")
-
-        try:
-            self.client.write(
-                self._key_name,
-                None,
-                ttl=self.expire,
-                prevValue=self._owner,
-                prevExist=True,
-                refresh=True,
-            )
-            return True
-        except (etcd.EtcdCompareFailed, etcd.EtcdKeyNotFound):
-            return False
-
-    @property
-    def _locked(self):
-        try:
-            self.client.get(self._key_name)
-            return True
-        except etcd.EtcdKeyNotFound:
-            return False
 
 
 class MCLock(BaseLock):

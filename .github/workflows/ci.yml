@@ -58,7 +58,6 @@ jobs:
 
     env:
       REDIS_HOST: 127.0.0.1
-      ETCD_HOST: 127.0.0.1
       MEMCACHED_HOST: 127.0.0.1
 
     steps:
@@ -69,9 +68,6 @@ jobs:
         with:
           python-version: ${{ matrix.py }}
           enable-cache: true
-
-      - name: Install libmemcached-dev
-        run: sudo apt-get update && sudo apt-get install -y libmemcached-dev
 
       - name: Install sherlock
         run: uv sync --locked --all-extras
