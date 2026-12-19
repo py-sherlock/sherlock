@@ -30,7 +30,12 @@ def redis_client() -> Iterator[redis.Redis]:
         port=int(os.getenv("REDIS_PORT", "6379")),
     )
     yield client
-    client.delete("test_lock", "ns_test_lock")
+    client.delete(
+        "test_lock",
+        "ns_test_lock",
+        "{test_lock}:fencing_token",
+        "{ns_test_lock}:fencing_token",
+    )
 
 
 @pytest.fixture
@@ -40,7 +45,12 @@ def valkey_client() -> Iterator[valkey.Valkey]:
         port=int(os.getenv("VALKEY_PORT", "6380")),
     )
     yield client
-    client.delete("test_lock", "ns_test_lock")
+    client.delete(
+        "test_lock",
+        "ns_test_lock",
+        "{test_lock}:fencing_token",
+        "{ns_test_lock}:fencing_token",
+    )
 
 
 @pytest.fixture
@@ -191,6 +201,50 @@ class TestRedisLockIntegration:
         lock_b.release()
         assert lock_b.locked() is False
 
+    def test_fencing_token_monotonic_and_fences_stale_holder(
+        self, redis_client: redis.Redis
+    ) -> None:
+        highest_seen = 0
+        stored: str | None = None
+
+        def fenced_write(value: str, token: int) -> bool:
+            nonlocal highest_seen, stored
+            if token < highest_seen:
+                return False
+            highest_seen = token
+            stored = value
+            return True
+
+        lock_a = sherlock.RedisLock(
+            "test_lock", client=redis_client, expire=1, fencing=True
+        )
+        lock_b = sherlock.RedisLock(
+            "test_lock", client=redis_client, expire=30, fencing=True
+        )
+
+        assert lock_a.acquire() is True
+        token_a = lock_a.fencing_token
+        assert token_a is not None
+        assert token_a >= 1
+
+        time.sleep(2)
+        assert lock_b.acquire() is True
+        token_b = lock_b.fencing_token
+        assert token_b is not None
+        assert token_b > token_a
+
+        assert fenced_write("from-b", token_b) is True
+        assert fenced_write("stale-from-a", token_a) is False
+        assert stored == "from-b"
+
+        lock_b.release()
+        assert lock_b.fencing_token is None
+
+        assert lock_b.acquire() is True
+        assert lock_b.fencing_token is not None
+        assert lock_b.fencing_token > token_b
+        lock_b.release()
+
 
 class TestValkeyLockIntegration:
     def test_acquire(self, valkey_client: valkey.Valkey) -> None:
@@ -317,6 +371,50 @@ class TestValkeyLockIntegration:
         assert lock_b.renew() is True
         lock_b.release()
         assert lock_b.locked() is False
+
+    def test_fencing_token_monotonic_and_fences_stale_holder(
+        self, valkey_client: valkey.Valkey
+    ) -> None:
+        highest_seen = 0
+        stored: str | None = None
+
+        def fenced_write(value: str, token: int) -> bool:
+            nonlocal highest_seen, stored
+            if token < highest_seen:
+                return False
+            highest_seen = token
+            stored = value
+            return True
+
+        lock_a = sherlock.ValkeyLock(
+            "test_lock", client=valkey_client, expire=1, fencing=True
+        )
+        lock_b = sherlock.ValkeyLock(
+            "test_lock", client=valkey_client, expire=30, fencing=True
+        )
+
+        assert lock_a.acquire() is True
+        token_a = lock_a.fencing_token
+        assert token_a is not None
+        assert token_a >= 1
+
+        time.sleep(2)
+        assert lock_b.acquire() is True
+        token_b = lock_b.fencing_token
+        assert token_b is not None
+        assert token_b > token_a
+
+        assert fenced_write("from-b", token_b) is True
+        assert fenced_write("stale-from-a", token_a) is False
+        assert stored == "from-b"
+
+        lock_b.release()
+        assert lock_b.fencing_token is None
+
+        assert lock_b.acquire() is True
+        assert lock_b.fencing_token is not None
+        assert lock_b.fencing_token > token_b
+        lock_b.release()
 
 
 class TestMCLockIntegration:
@@ -610,3 +708,45 @@ class TestKubernetesLockIntegration:
         assert lock_b.renew() is True
         lock_b.release()
         assert lock_b.locked() is False
+
+    def test_fencing_token_monotonic_and_fences_stale_holder(
+        self, k8s_client: kubernetes.client.CoordinationV1Api
+    ) -> None:
+        highest_seen = 0
+        stored: str | None = None
+
+        def fenced_write(value: str, token: int) -> bool:
+            nonlocal highest_seen, stored
+            if token < highest_seen:
+                return False
+            highest_seen = token
+            stored = value
+            return True
+
+        lock_a = sherlock.KubernetesLock("test-lock", "default", expire=1, fencing=True)
+        lock_b = sherlock.KubernetesLock(
+            "test-lock", "default", expire=30, fencing=True
+        )
+
+        assert lock_a.acquire() is True
+        token_a = lock_a.fencing_token
+        assert token_a is not None
+        assert token_a >= 1
+
+        time.sleep(2)
+        assert lock_b.acquire() is True
+        token_b = lock_b.fencing_token
+        assert token_b is not None
+        assert token_b > token_a
+
+        assert fenced_write("from-b", token_b) is True
+        assert fenced_write("stale-from-a", token_a) is False
+        assert stored == "from-b"
+
+        lock_b.release()
+        assert lock_b.fencing_token is None
+
+        assert lock_b.acquire() is True
+        assert lock_b.fencing_token is not None
+        assert lock_b.fencing_token > token_b
+        lock_b.release()

@@ -23,9 +23,14 @@ import sherlock
 
 class TestBaseLock:
     def test_init_uses_global_defaults(self) -> None:
-        sherlock.configure(namespace="new_namespace")
+        sherlock.configure(namespace="new_namespace", fencing=True)
         lock = sherlock.BaseLock("lockname")
         assert lock.namespace == "new_namespace"
+        assert lock.fencing is True
+        assert lock.fencing_token is None
+
+        override = sherlock.BaseLock("lockname", fencing=False)
+        assert override.fencing is False
 
     def test_init_does_not_use_global_default_for_client_obj(self) -> None:
         client_obj = redis.Redis()
@@ -113,6 +118,7 @@ class TestLock:
     def test_lock_without_configured_backend_raises(self) -> None:
         lock = sherlock.Lock("name")
         assert lock._lock_proxy is None
+        assert lock.fencing_token is None
 
         with pytest.raises(sherlock.LockException):
             lock.acquire()
@@ -135,10 +141,12 @@ class TestLock:
         proxy.acquire.return_value = True
         proxy.renew.return_value = True
         proxy.locked.return_value = False
+        proxy.fencing_token = 7
         lock._lock_proxy = proxy
 
         assert lock.acquire() is True
         proxy.acquire.assert_called_once_with(False)
+        assert lock.fencing_token == 7
 
         assert lock.renew() is True
         proxy.renew.assert_called_once()
@@ -210,8 +218,73 @@ class TestRedisLock:
             lock.renew()
 
         lock._owner = "stale-owner"
+        lock._fencing_token = 9
         with pytest.raises(sherlock.LockNotOwnedException):
             lock.release()
+        assert lock.fencing_token is None
+
+    def test_fencing_token_key_uses_cluster_safe_hash_tags(self) -> None:
+        plain = sherlock.RedisLock("lock", client=Mock(), fencing=True)
+        assert plain._fencing_token_key == "{lock}:fencing_token"
+
+        namespaced = sherlock.RedisLock(
+            "lock", client=Mock(), namespace="ns", fencing=True
+        )
+        assert namespaced._fencing_token_key == "{ns_lock}:fencing_token"
+
+        tagged = sherlock.RedisLock("{tenant}_lock", client=Mock(), fencing=True)
+        assert tagged._fencing_token_key == "{tenant}_lock:fencing_token"
+
+        # Keys with '}' outside a non-empty '{tag}' cannot be co-located in Cluster
+        with pytest.raises(ValueError, match="Redis Cluster hash tags"):
+            sherlock.RedisLock("foo{}bar", client=Mock(), fencing=True)
+        with pytest.raises(ValueError, match="Redis Cluster hash tags"):
+            sherlock.RedisLock("foo}bar", client=Mock(), fencing=True)
+
+    def test_acquire_without_fencing_uses_single_key_and_no_token(self) -> None:
+        client = Mock()
+        acquire_script = Mock(return_value=1)
+        release_script = Mock(return_value=1)
+        renew_script = Mock(return_value=1)
+        client.register_script.side_effect = [
+            acquire_script,
+            release_script,
+            renew_script,
+        ]
+        lock = sherlock.RedisLock("lock", client=client, expire=30)
+
+        assert lock.fencing is False
+        assert lock.acquire(blocking=False) is True
+        assert lock.fencing_token is None
+        assert acquire_script.call_args.kwargs["keys"] == ["lock"]
+
+    def test_acquire_records_fencing_token_and_release_clears_it(self) -> None:
+        client = Mock()
+        acquire_script = Mock(side_effect=[0, 42, 0])
+        release_script = Mock(return_value=1)
+        renew_script = Mock(return_value=1)
+        client.register_script.side_effect = [
+            acquire_script,
+            release_script,
+            renew_script,
+        ]
+        lock = sherlock.RedisLock("lock", client=client, expire=30, fencing=True)
+
+        assert lock.acquire(blocking=False) is False
+        assert lock.fencing_token is None
+
+        assert lock.acquire(blocking=False) is True
+        assert lock.fencing_token == 42
+        call_kwargs = acquire_script.call_args.kwargs
+        assert call_kwargs["keys"] == ["lock", "{lock}:fencing_token"]
+
+        # A failed re-acquire clears any stale fencing_token from an earlier hold
+        assert lock.acquire(blocking=False) is False
+        assert lock.fencing_token is None
+
+        lock._fencing_token = 42
+        lock.release()
+        assert lock.fencing_token is None
 
 
 class TestValkeyLock:
@@ -251,6 +324,28 @@ class TestValkeyLock:
         with pytest.raises(sherlock.LockBackendException):
             lock.locked()
 
+    def test_acquire_records_fencing_token_and_release_clears_it(self) -> None:
+        client = Mock()
+        acquire_script = Mock(return_value=5)
+        release_script = Mock(return_value=1)
+        renew_script = Mock(return_value=1)
+        client.register_script.side_effect = [
+            acquire_script,
+            release_script,
+            renew_script,
+        ]
+        lock = sherlock.ValkeyLock("lock", client=client, expire=30, fencing=True)
+
+        assert lock.acquire(blocking=False) is True
+        assert lock.fencing_token == 5
+        assert acquire_script.call_args.kwargs["keys"] == [
+            "lock",
+            "{lock}:fencing_token",
+        ]
+
+        lock.release()
+        assert lock.fencing_token is None
+
 
 class TestMCLock:
     def test_key_names_without_and_with_namespace(self) -> None:
@@ -265,6 +360,11 @@ class TestMCLock:
         lock = sherlock.MCLock("lock")
         assert lock._key_name == "global_namespace_lock"
 
+    def test_fencing_true_raises_value_error(self) -> None:
+        pytest.importorskip("pylibmc")
+        with pytest.raises(ValueError, match="does not support fencing tokens"):
+            sherlock.MCLock("lock", client=Mock(), fencing=True)
+
     def test_acquire_release_and_cas_renew(self) -> None:
         pytest.importorskip("pylibmc")
         client = Mock()
@@ -273,6 +373,7 @@ class TestMCLock:
         lock = sherlock.MCLock("lock", client=client, expire=30)
 
         assert lock.acquire(blocking=False) is True
+        assert lock.fencing_token is None
         owner = lock._owner
         assert owner is not None
         client.add.assert_called_once_with("lock", owner, 30)
@@ -637,8 +738,11 @@ class TestKubernetesLock:
         self,
     ) -> None:
         client = Mock()
-        lock = sherlock.KubernetesLock("lock", "default", client=client, expire=5)
+        lock = sherlock.KubernetesLock(
+            "lock", "default", client=client, expire=5, fencing=True
+        )
         lock._owner = "worker-a"
+        lock._fencing_token = 19
         expired = lock._now() - datetime.timedelta(seconds=60)
         client.read_namespaced_lease.return_value = kubernetes.client.V1Lease(
             metadata=kubernetes.client.V1ObjectMeta(
@@ -656,8 +760,98 @@ class TestKubernetesLock:
             lock.release()
 
         assert lock._owner is None
+        assert lock.fencing_token is None
         delete_options = client.delete_namespaced_lease.call_args.kwargs["body"]
         assert delete_options.preconditions.resource_version == "19"
+
+    def test_fencing_token_disabled_by_default(self) -> None:
+        client = Mock()
+        lock = sherlock.KubernetesLock("lock", "default", client=client, expire=30)
+        client.read_namespaced_lease.side_effect = (
+            kubernetes.client.exceptions.ApiException(reason="Not Found")
+        )
+        client.create_namespaced_lease.return_value = kubernetes.client.V1Lease(
+            metadata=kubernetes.client.V1ObjectMeta(
+                name="lock", namespace="default", resource_version="10"
+            ),
+            spec=kubernetes.client.V1LeaseSpec(lease_transitions=0),
+        )
+
+        assert lock.acquire(blocking=False) is True
+        assert lock.fencing_token is None
+
+    def test_fencing_token_from_create_and_takeover(self) -> None:
+        client = Mock()
+        lock = sherlock.KubernetesLock(
+            "lock", "default", client=client, expire=30, fencing=True
+        )
+        client.read_namespaced_lease.side_effect = (
+            kubernetes.client.exceptions.ApiException(reason="Not Found")
+        )
+        client.create_namespaced_lease.return_value = kubernetes.client.V1Lease(
+            metadata=kubernetes.client.V1ObjectMeta(
+                name="lock", namespace="default", resource_version="10"
+            ),
+            spec=kubernetes.client.V1LeaseSpec(lease_transitions=0),
+        )
+
+        assert lock.acquire(blocking=False) is True
+        assert lock.fencing_token == 10
+        created_body = client.create_namespaced_lease.call_args.kwargs["body"]
+        assert created_body.spec.lease_transitions == 0
+
+        # Release clears fencing_token
+        client.read_namespaced_lease.side_effect = None
+        now = lock._now()
+        client.read_namespaced_lease.return_value = kubernetes.client.V1Lease(
+            metadata=kubernetes.client.V1ObjectMeta(
+                name="lock", namespace="default", resource_version="10"
+            ),
+            spec=kubernetes.client.V1LeaseSpec(
+                acquire_time=now,
+                holder_identity=lock._owner,
+                lease_duration_seconds=30,
+                renew_time=now,
+                lease_transitions=0,
+            ),
+        )
+        lock.release()
+        assert lock.fencing_token is None
+
+        # Takeover of expired Lease bumps lease_transitions and captures new RV
+        expired = now - datetime.timedelta(seconds=60)
+        client.read_namespaced_lease.return_value = kubernetes.client.V1Lease(
+            metadata=kubernetes.client.V1ObjectMeta(
+                name="lock", namespace="default", resource_version="14"
+            ),
+            spec=kubernetes.client.V1LeaseSpec(
+                acquire_time=expired,
+                holder_identity="stale-holder",
+                lease_duration_seconds=5,
+                renew_time=expired,
+                lease_transitions=0,
+            ),
+        )
+        client.replace_namespaced_lease.return_value = kubernetes.client.V1Lease(
+            metadata=kubernetes.client.V1ObjectMeta(
+                name="lock", namespace="default", resource_version="15"
+            ),
+            spec=kubernetes.client.V1LeaseSpec(lease_transitions=1),
+        )
+
+        assert lock.acquire(blocking=False) is True
+        assert lock.fencing_token == 15
+        replaced_body = client.replace_namespaced_lease.call_args.kwargs["body"]
+        assert replaced_body.spec.lease_transitions == 1
+
+        # Non-numeric and non-ASCII digit resourceVersion degrade gracefully to None
+        for rv in ("opaque-token", "²"):
+            opaque_lease = kubernetes.client.V1Lease(
+                metadata=kubernetes.client.V1ObjectMeta(
+                    name="lock", namespace="default", resource_version=rv
+                )
+            )
+            assert sherlock.KubernetesLock._extract_fencing_token(opaque_lease) is None
 
 
 class TestFileLock:
@@ -881,6 +1075,81 @@ class TestFileLock:
             )
 
         long_lock.release()
+
+    def test_fencing_disabled_by_default_creates_no_token_file(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        lock = sherlock.FileLock("plain-lock", client=tmp_path, expire=30)
+        assert lock.fencing is False
+        assert lock.acquire() is True
+        assert lock.fencing_token is None
+        assert not lock._token_file.exists()
+        lock.release()
+
+    def test_fencing_token_monotonic_and_rejects_stale_writer(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        highest_seen = 0
+        stored_value: str | None = None
+
+        def fenced_write(value: str, token: int) -> bool:
+            nonlocal highest_seen, stored_value
+            if token < highest_seen:
+                return False
+            highest_seen = token
+            stored_value = value
+            return True
+
+        lock_a = sherlock.FileLock(
+            "fenced-lock", client=tmp_path, expire=0.1, fencing=True
+        )
+        lock_b = sherlock.FileLock(
+            "fenced-lock", client=tmp_path, expire=30, fencing=True
+        )
+
+        assert lock_a.fencing_token is None
+        assert lock_a.acquire() is True
+        t1 = lock_a.fencing_token
+        assert t1 == 1
+        lock_a.release()
+        assert lock_a.fencing_token is None
+
+        # Re-acquire increments monotonically across release
+        assert lock_a.acquire() is True
+        t2 = lock_a.fencing_token
+        assert t2 == 2
+
+        # Pause Worker A beyond expiry; Worker B takes over with a strictly higher token
+        time.sleep(0.15)
+        assert lock_b.acquire() is True
+        t3 = lock_b.fencing_token
+        assert t3 == 3
+        assert t3 > t2
+
+        # Worker B writes first with token 3; Worker A's stale write (token 2)
+        # is rejected by the fenced resource.
+        assert fenced_write("from-b", t3) is True
+        assert fenced_write("stale-from-a", t2) is False
+        assert stored_value == "from-b"
+
+        # A failed re-acquire by Worker A clears its stale fencing_token
+        assert lock_a.acquire(blocking=False) is False
+        assert lock_a.fencing_token is None
+
+        lock_b.release()
+        assert lock_b.fencing_token is None
+
+    def test_corrupt_or_empty_token_file_fails_closed(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        lock = sherlock.FileLock(
+            "corrupt-token", client=tmp_path, expire=30, fencing=True
+        )
+        for bad_content in ("", "   \n", "-5", "not-an-int"):
+            lock._token_file.write_text(bad_content, encoding="utf-8")
+            with pytest.raises(sherlock.LockBackendException):
+                lock.acquire(blocking=False)
+            assert lock.fencing_token is None
 
 
 @pytest.mark.parametrize(

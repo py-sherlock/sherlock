@@ -74,7 +74,8 @@ class BaseLock:
             lock_name: Name uniquely identifying the lock across processes.
             **kwargs: Optional overrides for global configuration:
                 `namespace` (`str | None`), `expire` (`float | None`),
-                `timeout` (`float`), `retry_interval` (`float`), and `client`.
+                `timeout` (`float`), `retry_interval` (`float`),
+                `fencing` (`bool`), and `client`.
         """
         from . import _configuration
 
@@ -87,7 +88,26 @@ class BaseLock:
         self.retry_interval: float = kwargs.get(
             "retry_interval", _configuration.retry_interval
         )
+        self.fencing: bool = bool(kwargs.get("fencing", _configuration.fencing))
         self.client: Any = kwargs["client"] if kwargs.get("client") else None
+        self._fencing_token: int | None = None
+
+    @property
+    def fencing_token(self) -> int | None:
+        """Monotonically increasing fencing token for the current acquisition.
+
+        Returns an `int` assigned when this instance acquired the lock with
+        `fencing=True`, or `None` if `fencing` is `False`, the lock is not
+        currently held by this instance, or the backend could not produce a
+        numeric token (e.g., a custom Kubernetes API server emitting an opaque
+        `resourceVersion`).
+
+        Downstream resources must validate and persist the highest seen token
+        atomically alongside writes for fencing to protect against stale
+        holders. Whether ordering survives backend restarts or failover
+        depends on the backend and its deployment topology.
+        """
+        return self._fencing_token
 
     @property
     def _locked(self) -> bool:
@@ -121,6 +141,7 @@ class BaseLock:
             LockBackendException: If a backend or transport error leaves the
                 acquisition outcome indeterminate.
         """
+        self._fencing_token = None
         if blocking is True:
             deadline = time.monotonic() + self.timeout
             while True:
@@ -237,6 +258,13 @@ class Lock(BaseLock):
             )
         return self._lock_proxy
 
+    @property
+    def fencing_token(self) -> int | None:
+        """Return the active backend proxy's fencing token, if any."""
+        if self._lock_proxy is None:
+            return None
+        return self._lock_proxy.fencing_token
+
     def _acquire(self) -> bool:
         return self._require_proxy().acquire(False)
 
@@ -261,6 +289,18 @@ class _RedisProtocolLock(BaseLock):
         redis.call('EXPIRE', KEYS[1], expire)
     end
     return result
+    """
+
+    _acquire_fencing_script = """
+    local result = redis.call('SETNX', KEYS[1], ARGV[1])
+    if result == 1 then
+        local expire = tonumber(ARGV[2])
+        if expire ~= -1 then
+            redis.call('EXPIRE', KEYS[1], expire)
+        end
+        return redis.call('INCR', KEYS[2])
+    end
+    return 0
     """
 
     _release_script = """
@@ -289,9 +329,14 @@ class _RedisProtocolLock(BaseLock):
     def _register_scripts(
         self, backend_errors: tuple[type[BaseException], ...]
     ) -> None:
+        if self.fencing:
+            _ = self._fencing_token_key
         self._owner: str | None = None
         self._backend_errors = backend_errors
-        self._acquire_func = self.client.register_script(self._acquire_script)
+        acquire_script = (
+            self._acquire_fencing_script if self.fencing else self._acquire_script
+        )
+        self._acquire_func = self.client.register_script(acquire_script)
         self._release_func = self.client.register_script(self._release_script)
         self._renew_func = self.client.register_script(self._renew_script)
 
@@ -301,9 +346,42 @@ class _RedisProtocolLock(BaseLock):
             return f"{self.namespace}_{self.lock_name}"
         return self.lock_name
 
+    @property
+    def _fencing_token_key(self) -> str:
+        """Return a Cluster hash-tag-aligned counter key for fencing tokens."""
+        key = self._key_name
+        start = key.find("{")
+        if start != -1:
+            end = key.find("}", start + 1)
+            if end > start + 1:
+                return f"{key}:fencing_token"
+        if "}" in key:
+            raise ValueError(
+                "Lock key cannot contain '}' outside a non-empty '{tag}' "
+                "when fencing=True (incompatible with Redis Cluster hash tags)."
+            )
+        return f"{{{key}}}:fencing_token"
+
     def _acquire(self) -> bool:
+        self._fencing_token = None
         owner = str(uuid.uuid4())
         expire = -1 if self.expire is None else self.expire
+        if self.fencing:
+            try:
+                token = self._acquire_func(
+                    keys=[self._key_name, self._fencing_token_key],
+                    args=[owner, expire],
+                )
+            except self._backend_errors as exc:
+                raise LockBackendException(
+                    "Backend error while acquiring lock."
+                ) from exc
+            if not token or int(token) <= 0:
+                return False
+            self._owner = owner
+            self._fencing_token = int(token)
+            return True
+
         try:
             acquired = self._acquire_func(keys=[self._key_name], args=[owner, expire])
         except self._backend_errors as exc:
@@ -324,12 +402,14 @@ class _RedisProtocolLock(BaseLock):
 
         if released != 1:
             self._owner = None
+            self._fencing_token = None
             raise LockNotOwnedException(
                 "Lock could not be released because it was "
                 "not acquired by this instance."
             )
 
         self._owner = None
+        self._fencing_token = None
 
     def _renew(self) -> bool:
         if self._owner is None:
@@ -412,6 +492,12 @@ class MCLock(BaseLock):
             ) from exc
 
         super().__init__(lock_name, **kwargs)
+
+        if self.fencing:
+            raise ValueError(
+                "MCLock does not support fencing tokens because Memcached is "
+                "an ephemeral LRU cache."
+            )
 
         if self.client is None:
             self.client = pylibmc.Client(
@@ -626,6 +712,21 @@ class KubernetesLock(BaseLock):
     ) -> bool:
         return now > self._expiry_time(lease)
 
+    @staticmethod
+    def _extract_fencing_token(lease: kubernetes.client.V1Lease) -> int | None:
+        """Extract a numeric fencing token from Lease `metadata.resource_version`."""
+        metadata = getattr(lease, "metadata", None)
+        resource_version = getattr(metadata, "resource_version", None)
+        if (
+            isinstance(resource_version, str)
+            and resource_version.isascii()
+            and resource_version.isdigit()
+        ):
+            return int(resource_version)
+        if isinstance(resource_version, int) and not isinstance(resource_version, bool):
+            return resource_version
+        return None
+
     def _create_lease(self, owner: str) -> kubernetes.client.V1Lease | None:
         now = self._now()
         try:
@@ -640,6 +741,7 @@ class KubernetesLock(BaseLock):
                         acquire_time=now,
                         renew_time=now,
                         lease_duration_seconds=self._lease_duration_seconds,
+                        lease_transitions=0,
                     ),
                 ),
             )
@@ -714,13 +816,18 @@ class KubernetesLock(BaseLock):
         return datetime.datetime.now(tz=datetime.UTC)
 
     def _acquire(self) -> bool:
+        self._fencing_token = None
         owner = str(uuid.uuid4())
 
         # `.metadata.resource_version` guards against concurrent lease updates.
         lease = self._get_lease()
         if lease is None:
-            if self._create_lease(owner) is not None:
+            created = self._create_lease(owner)
+            if created is not None:
                 self._owner = owner
+                self._fencing_token = (
+                    self._extract_fencing_token(created) if self.fencing else None
+                )
                 return True
             return False
 
@@ -739,12 +846,17 @@ class KubernetesLock(BaseLock):
             spec.acquire_time = now
             spec.renew_time = now
             spec.lease_duration_seconds = self._lease_duration_seconds
+            spec.lease_transitions = (spec.lease_transitions or 0) + 1
         else:
             return False
 
-        if self._replace_lease(lease) is None:
+        replaced = self._replace_lease(lease)
+        if replaced is None:
             return False
         self._owner = owner
+        self._fencing_token = (
+            self._extract_fencing_token(replaced) if self.fencing else None
+        )
         return True
 
     def _release(self) -> None:
@@ -754,11 +866,13 @@ class KubernetesLock(BaseLock):
         lease = self._get_lease()
         if lease is None:
             self._owner = None
+            self._fencing_token = None
             raise LockNotOwnedException(
                 "Lock could not be released as it no longer exists."
             )
         if lease.spec is None or self._owner != lease.spec.holder_identity:
             self._owner = None
+            self._fencing_token = None
             raise LockNotOwnedException(
                 "Lock could not be released because it was "
                 "not acquired by this instance."
@@ -769,8 +883,10 @@ class KubernetesLock(BaseLock):
             self._delete_lease(lease)
         except LockNotOwnedException:
             self._owner = None
+            self._fencing_token = None
             raise
         self._owner = None
+        self._fencing_token = None
         if expired:
             raise LockNotOwnedException("Lock could not be released as it has expired.")
 
@@ -826,6 +942,7 @@ class FileLock(BaseLock):
 
         self._owner: str | None = None
         self._data_file: pathlib.Path = self.client / f"{self._key_name}.json"
+        self._token_file: pathlib.Path = self.client / f"{self._key_name}.token"
         self._lock_file: filelock.FileLock = filelock.FileLock(
             self.client / f"{self._key_name}.lock"
         )
@@ -854,15 +971,12 @@ class FileLock(BaseLock):
             expiry_time = expiry_time.astimezone(tz=datetime.UTC)
         return now > expiry_time
 
-    def _write_data(self, data: dict[str, Any]) -> None:
-        """Atomically write lock metadata via a sibling temp file and os.replace."""
-        payload = json.dumps(data)
+    def _write_text_atomic(self, target: pathlib.Path, payload: str) -> None:
+        """Atomically write UTF-8 text via a sibling temp file and os.replace."""
         tmp_path: pathlib.Path | None = None
         try:
             while True:
-                candidate = (
-                    self._data_file.parent / f".sherlock.{secrets.token_hex(8)}.tmp"
-                )
+                candidate = target.parent / f".sherlock.{secrets.token_hex(8)}.tmp"
                 try:
                     fd = os.open(
                         candidate,
@@ -884,14 +998,33 @@ class FileLock(BaseLock):
                 tmp.write(payload)
                 tmp.flush()
                 os.fsync(tmp.fileno())
-            os.replace(tmp_path, self._data_file)
+            os.replace(tmp_path, target)
         except BaseException:
             if tmp_path is not None:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink()
             raise
 
+    def _write_data(self, data: dict[str, Any]) -> None:
+        """Atomically write lock metadata via a sibling temp file and os.replace."""
+        self._write_text_atomic(self._data_file, json.dumps(data))
+
+    def _next_fencing_token(self) -> int:
+        """Increment and persist the monotonic local fencing token."""
+        current = 0
+        if self._token_file.exists():
+            raw = self._token_file.read_text(encoding="utf-8").strip()
+            if not raw:
+                raise ValueError("Fencing token file is empty.")
+            current = int(raw)
+            if current < 0:
+                raise ValueError("Fencing token file contains a negative value.")
+        next_token = current + 1
+        self._write_text_atomic(self._token_file, str(next_token))
+        return next_token
+
     def _acquire(self) -> bool:
+        self._fencing_token = None
         owner = str(uuid.uuid4())
 
         try:
@@ -909,10 +1042,12 @@ class FileLock(BaseLock):
                 else:
                     data = {"owner": owner, "expiry_time": self._expiry_time()}
 
+                token = self._next_fencing_token() if self.fencing else None
                 self._write_data(data)
                 self._owner = owner
+                self._fencing_token = token
                 return True
-        except (OSError, filelock.Timeout, json.JSONDecodeError) as exc:
+        except (OSError, filelock.Timeout, json.JSONDecodeError, ValueError) as exc:
             raise LockBackendException("Backend error while acquiring lock.") from exc
 
     def _release(self) -> None:
@@ -923,12 +1058,14 @@ class FileLock(BaseLock):
             with self._lock_file:
                 if not self._data_file.exists():
                     self._owner = None
+                    self._fencing_token = None
                     raise LockNotOwnedException(
                         "Lock could not be released as it no longer exists."
                     )
                 data = json.loads(self._data_file.read_text())
                 if self._owner != data["owner"]:
                     self._owner = None
+                    self._fencing_token = None
                     raise LockNotOwnedException(
                         "Lock could not be released because it was "
                         "not acquired by this instance."
@@ -938,6 +1075,7 @@ class FileLock(BaseLock):
         except (OSError, filelock.Timeout, json.JSONDecodeError) as exc:
             raise LockBackendException("Backend error while releasing lock.") from exc
         self._owner = None
+        self._fencing_token = None
         if expired:
             raise LockNotOwnedException("Lock could not be released as it has expired.")
 

@@ -27,11 +27,21 @@ class TestConfiguration:
 
     def test_updates_valid_settings(self) -> None:
         config = _Configuration()
-        config.update(namespace="something", expire=30, timeout=5, retry_interval=0.2)
+        assert config.fencing is False
+        config.update(
+            namespace="something",
+            expire=30,
+            timeout=5,
+            retry_interval=0.2,
+            fencing=True,
+        )
         assert config.namespace == "something"
         assert config.expire == 30
         assert config.timeout == 5
         assert config.retry_interval == 0.2
+        assert config.fencing is True
+        config.reset()
+        assert config.fencing is False
 
     def test_backend_default_is_none(self) -> None:
         config = _Configuration()

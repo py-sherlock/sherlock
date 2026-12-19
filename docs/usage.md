@@ -84,6 +84,16 @@ with Lock("long_job", expire=30) as lock:
     do_part_two()
 ```
 
+## Fencing Tokens
+
+Fencing tokens are **opt-in** (`fencing=True` per lock, or globally via `sherlock.configure(fencing=True)`). When enabled on backends that support monotonic counters (`RedisLock`, `ValkeyLock`, `KubernetesLock`, and `FileLock`), `lock.fencing_token` exposes an `int` after a successful `acquire()`. Pass this token to downstream datastores so they can atomically reject writes from stale lock holders (see [Guarantees & API Contract](guarantees.md#4-stale-writer-vs-durable-state-why-fencing-matters) for failover, ACL, and retention details; `MCLock` raises `ValueError` if `fencing=True`):
+
+```python
+with Lock("account_42", expire=30, fencing=True) as lock:
+    token = lock.fencing_token
+    save_if_newer(account_id=42, token=token, payload=data)
+```
+
 ## Mixing Multiple Backends
 
 Global configuration does not restrict you to a single backend. You can instantiate backend-specific locks directly alongside `sherlock.Lock`:
