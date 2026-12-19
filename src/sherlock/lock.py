@@ -294,70 +294,58 @@ class Lock(BaseLock):
 
 
 class _RedisProtocolLock(BaseLock):
-    """Shared Lua-script lock implementation for Redis-protocol backends."""
+    """Shared lock implementation for Redis-protocol backends."""
+
+    _FENCING_TOKEN_SUFFIX = ":fencing_token"
 
     _acquire_script = """
-    local expire_ms = tonumber(ARGV[2])
-    local ok
-    if expire_ms == -1 then
-        ok = redis.call('SET', KEYS[1], ARGV[1], 'NX')
+    if redis.call('EXISTS', KEYS[1]) == 1 then
+        return 0
+    end
+    local token = redis.call('INCR', KEYS[2])
+    if ARGV[2] == '-1' then
+        redis.call('SET', KEYS[1], ARGV[1], 'NX')
     else
-        ok = redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', expire_ms)
+        redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2])
     end
-    if ok then
-        return 1
-    end
-    return 0
-    """
-
-    _acquire_fencing_script = """
-    local expire_ms = tonumber(ARGV[2])
-    local ok
-    if expire_ms == -1 then
-        ok = redis.call('SET', KEYS[1], ARGV[1], 'NX')
-    else
-        ok = redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', expire_ms)
-    end
-    if ok then
-        return redis.call('INCR', KEYS[2])
-    end
-    return 0
+    return token
     """
 
     _release_script = """
-    local result = 0
-    if redis.call('GET', KEYS[1]) == ARGV[1] then
-        redis.call('DEL', KEYS[1])
-        result = 1
+    if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+        return 0
     end
-    return result
+    redis.call('DEL', KEYS[1])
+    return 1
     """
 
     _renew_script = """
-    local result = 0
-    if redis.call('GET', KEYS[1]) == ARGV[1] then
-        local expire_ms = tonumber(ARGV[2])
-        if expire_ms ~= -1 then
-            redis.call('PEXPIRE', KEYS[1], expire_ms)
-        else
-            redis.call('PERSIST', KEYS[1])
-        end
-        result = 1
+    if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+        return 0
     end
-    return result
+    if ARGV[2] == '-1' then
+        redis.call('PERSIST', KEYS[1])
+    else
+        redis.call('PEXPIRE', KEYS[1], ARGV[2])
+    end
+    return 1
     """
 
     def _register_scripts(
         self, backend_errors: tuple[type[BaseException], ...]
     ) -> None:
-        if self.fencing:
-            _ = self._fencing_token_key
+        if self._key_name.endswith(self._FENCING_TOKEN_SUFFIX):
+            raise ValueError(
+                "Lock key cannot end with reserved suffix "
+                f"{self._FENCING_TOKEN_SUFFIX!r}."
+            )
         self._owner: str | None = None
         self._backend_errors = backend_errors
-        acquire_script = (
-            self._acquire_fencing_script if self.fencing else self._acquire_script
-        )
-        self._acquire_func = self.client.register_script(acquire_script)
+        self._fencing_token_key: str | None = None
+        self._acquire_func: Any = None
+        if self.fencing:
+            self._fencing_token_key = self._build_fencing_token_key()
+            self._acquire_func = self.client.register_script(self._acquire_script)
         self._release_func = self.client.register_script(self._release_script)
         self._renew_func = self.client.register_script(self._renew_script)
 
@@ -367,26 +355,25 @@ class _RedisProtocolLock(BaseLock):
             return f"{self.namespace}_{self.lock_name}"
         return self.lock_name
 
-    @property
-    def _fencing_token_key(self) -> str:
+    def _build_fencing_token_key(self) -> str:
         """Return a Cluster hash-tag-aligned counter key for fencing tokens."""
         key = self._key_name
         start = key.find("{")
         if start != -1:
             end = key.find("}", start + 1)
             if end > start + 1:
-                return f"{key}:fencing_token"
+                return f"{key}{self._FENCING_TOKEN_SUFFIX}"
         if "}" in key:
             raise ValueError(
                 "Lock key cannot contain '}' outside a non-empty '{tag}' "
                 "when fencing=True (incompatible with Redis Cluster hash tags)."
             )
-        return f"{{{key}}}:fencing_token"
+        return f"{{{key}}}{self._FENCING_TOKEN_SUFFIX}"
 
-    def _expire_ms(self) -> int:
+    def _expire_ms(self) -> int | None:
         expire = _validate_expire(self.expire)
         if expire is None:
-            return -1
+            return None
         return math.ceil(expire * 1000)
 
     def _acquire(self) -> bool:
@@ -394,10 +381,11 @@ class _RedisProtocolLock(BaseLock):
         owner = str(uuid.uuid4())
         expire_ms = self._expire_ms()
         if self.fencing:
+            expire_arg = -1 if expire_ms is None else expire_ms
             try:
                 token = self._acquire_func(
                     keys=[self._key_name, self._fencing_token_key],
-                    args=[owner, expire_ms],
+                    args=[owner, expire_arg],
                 )
             except self._backend_errors as exc:
                 raise LockBackendException(
@@ -410,12 +398,10 @@ class _RedisProtocolLock(BaseLock):
             return True
 
         try:
-            acquired = self._acquire_func(
-                keys=[self._key_name], args=[owner, expire_ms]
-            )
+            acquired = self.client.set(self._key_name, owner, nx=True, px=expire_ms)
         except self._backend_errors as exc:
             raise LockBackendException("Backend error while acquiring lock.") from exc
-        if acquired != 1:
+        if not acquired:
             return False
         self._owner = owner
         return True
@@ -445,9 +431,10 @@ class _RedisProtocolLock(BaseLock):
             raise LockNotOwnedException("Lock was not set by this process.")
 
         expire_ms = self._expire_ms()
+        expire_arg = -1 if expire_ms is None else expire_ms
         try:
             renewed = self._renew_func(
-                keys=[self._key_name], args=[self._owner, expire_ms]
+                keys=[self._key_name], args=[self._owner, expire_arg]
             )
         except self._backend_errors as exc:
             raise LockBackendException("Backend error while renewing lock.") from exc
