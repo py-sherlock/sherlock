@@ -95,7 +95,11 @@ class BaseLock:
         raise NotImplementedError("Must be implemented in the sub-class.")
 
     def locked(self) -> bool:
-        """Return whether the lock is currently held."""
+        """Return whether the lock is currently held.
+
+        Raises:
+            LockBackendException: If a backend or transport error occurs.
+        """
         return self._locked
 
     def _acquire(self) -> bool:
@@ -114,6 +118,8 @@ class BaseLock:
 
         Raises:
             LockTimeoutException: If `blocking=True` and the timeout elapses.
+            LockBackendException: If a backend or transport error leaves the
+                acquisition outcome indeterminate.
         """
         if blocking is True:
             deadline = time.monotonic() + self.timeout
@@ -135,7 +141,14 @@ class BaseLock:
         raise NotImplementedError("Must be implemented in the sub-class.")
 
     def release(self) -> None:
-        """Release an acquired lock."""
+        """Release an acquired lock.
+
+        Raises:
+            LockNotOwnedException: If the lock is not currently owned by this
+                instance.
+            LockBackendException: If a backend or transport error leaves the
+                release outcome indeterminate.
+        """
         self._release()
 
     def _renew(self) -> bool:
@@ -148,6 +161,12 @@ class BaseLock:
         Returns:
             `True` if the lock was successfully renewed, `False` if it has
             expired or is now held by another owner.
+
+        Raises:
+            LockNotOwnedException: If called before acquiring or after
+                releasing the lock.
+            LockBackendException: If a backend or transport error leaves the
+                renewal outcome indeterminate.
         """
         return self._renew()
 
@@ -525,7 +544,26 @@ class KubernetesLock(BaseLock):
             kubernetes.config.load_config()
             self.client = kubernetes.client.CoordinationV1Api()
 
+        backend_errors: list[type[BaseException]] = [
+            kubernetes.client.exceptions.OpenApiException,
+            OSError,
+        ]
+        try:
+            urllib3_exceptions = importlib.import_module("urllib3.exceptions")
+        except ImportError:
+            pass
+        else:
+            backend_errors.append(urllib3_exceptions.HTTPError)
+        self._backend_errors: tuple[type[BaseException], ...] = tuple(backend_errors)
         self._owner: str | None = None
+
+    @staticmethod
+    def _is_conflict(exc: kubernetes.client.exceptions.ApiException) -> bool:
+        return exc.status == 409 or exc.reason == "Conflict"
+
+    @staticmethod
+    def _is_not_found(exc: kubernetes.client.exceptions.ApiException) -> bool:
+        return exc.status == 404 or exc.reason == "Not Found"
 
     @property
     def _key_name(self) -> str:
@@ -574,8 +612,10 @@ class KubernetesLock(BaseLock):
             )
             return lease
         except kubernetes.client.exceptions.ApiException as exc:
-            if exc.reason == "Conflict":
+            if self._is_conflict(exc):
                 return None
+            raise LockBackendException("Failed to create Lock.") from exc
+        except self._backend_errors as exc:
             raise LockBackendException("Failed to create Lock.") from exc
 
     def _get_lease(self) -> kubernetes.client.V1Lease | None:
@@ -586,8 +626,10 @@ class KubernetesLock(BaseLock):
             )
             return lease
         except kubernetes.client.exceptions.ApiException as exc:
-            if exc.reason == "Not Found":
+            if self._is_not_found(exc):
                 return None
+            raise LockBackendException("Failed to read Lock.") from exc
+        except self._backend_errors as exc:
             raise LockBackendException("Failed to read Lock.") from exc
 
     def _replace_lease(
@@ -601,8 +643,10 @@ class KubernetesLock(BaseLock):
             )
             return replaced
         except kubernetes.client.exceptions.ApiException as exc:
-            if exc.reason == "Conflict":
+            if self._is_conflict(exc):
                 return None
+            raise LockBackendException("Failed to update Lock.") from exc
+        except self._backend_errors as exc:
             raise LockBackendException("Failed to update Lock.") from exc
 
     def _delete_lease(self, lease: kubernetes.client.V1Lease) -> None:
@@ -620,8 +664,10 @@ class KubernetesLock(BaseLock):
                 ),
             )
         except kubernetes.client.exceptions.ApiException as exc:
-            if exc.reason == "Not Found":
+            if self._is_not_found(exc):
                 return None
+            raise LockBackendException("Failed to release Lock.") from exc
+        except self._backend_errors as exc:
             raise LockBackendException("Failed to release Lock.") from exc
 
     def _now(self) -> datetime.datetime:

@@ -515,6 +515,74 @@ class TestKubernetesLock:
         delete_options = client.delete_namespaced_lease.call_args.kwargs["body"]
         assert delete_options.preconditions.resource_version == "42"
 
+    def test_transport_errors_raise_lock_backend_exception(self) -> None:
+        urllib3_exceptions = pytest.importorskip("urllib3.exceptions")
+        client = Mock()
+        lock = sherlock.KubernetesLock("lock", "default", client=client)
+
+        timeout_exc = urllib3_exceptions.ReadTimeoutError(
+            pool=Mock(), url="/apis/coordination.k8s.io/v1", message="read timed out"
+        )
+        client.read_namespaced_lease.side_effect = timeout_exc
+        with pytest.raises(sherlock.LockBackendException) as exc_info:
+            lock.acquire(blocking=False)
+        assert exc_info.value.__cause__ is timeout_exc
+
+        with pytest.raises(sherlock.LockBackendException):
+            lock.locked()
+
+        # Error during create_namespaced_lease
+        client.read_namespaced_lease.side_effect = (
+            kubernetes.client.exceptions.ApiException(status=404, reason="")
+        )
+        client.create_namespaced_lease.side_effect = OSError("connection reset")
+        with pytest.raises(sherlock.LockBackendException) as exc_info:
+            lock.acquire(blocking=False)
+        assert isinstance(exc_info.value.__cause__, OSError)
+
+        # Error during replace_namespaced_lease and delete_namespaced_lease
+        now = lock._now()
+        lock._owner = "worker-a"
+        client.read_namespaced_lease.side_effect = None
+        client.read_namespaced_lease.return_value = kubernetes.client.V1Lease(
+            metadata=kubernetes.client.V1ObjectMeta(
+                name="lock", namespace="default", resource_version="7"
+            ),
+            spec=kubernetes.client.V1LeaseSpec(
+                acquire_time=now,
+                holder_identity="worker-a",
+                lease_duration_seconds=60,
+                renew_time=now,
+            ),
+        )
+        client.replace_namespaced_lease.side_effect = timeout_exc
+        with pytest.raises(sherlock.LockBackendException) as exc_info:
+            lock.renew()
+        assert exc_info.value.__cause__ is timeout_exc
+
+        client.delete_namespaced_lease.side_effect = timeout_exc
+        with pytest.raises(sherlock.LockBackendException) as exc_info:
+            lock.release()
+        assert exc_info.value.__cause__ is timeout_exc
+
+    def test_http2_status_only_api_exceptions_are_classified(self) -> None:
+        client = Mock()
+        lock = sherlock.KubernetesLock("lock", "default", client=client)
+
+        # HTTP/2 responses may omit reason phrases; status 404/409 must still match.
+        client.read_namespaced_lease.side_effect = (
+            kubernetes.client.exceptions.ApiException(status=404, reason="")
+        )
+        client.create_namespaced_lease.side_effect = (
+            kubernetes.client.exceptions.ApiException(status=409, reason="")
+        )
+        assert lock.acquire(blocking=False) is False
+
+        client.read_namespaced_lease.side_effect = (
+            kubernetes.client.exceptions.ApiException(status=404, reason="")
+        )
+        assert lock.locked() is False
+
 
 class TestFileLock:
     """Unit and filesystem tests for FileLock (no external services required)."""
