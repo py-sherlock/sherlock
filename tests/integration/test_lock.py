@@ -6,6 +6,7 @@ import datetime
 import json
 import os
 import pathlib
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -67,7 +68,8 @@ class TestRedisLock(unittest.TestCase):
         lock = sherlock.RedisLock(self.lock_name, client=self.client, expire=None)
         lock.acquire()
         time.sleep(2)
-        self.assertTrue(self.client.ttl(self.lock_name) < 0)
+        self.assertTrue(lock.locked())
+        self.assertEqual(self.client.ttl(self.lock_name), -1)
 
     def test_release(self):
         lock = sherlock.RedisLock(self.lock_name, client=self.client)
@@ -108,7 +110,13 @@ class TestRedisLock(unittest.TestCase):
     def test_renew(self):
         lock = sherlock.lock.RedisLock(self.lock_name, client=self.client, expire=3600)
         self.assertTrue(lock.acquire())
-        lock.renew()
+        self.assertTrue(lock.renew())
+
+    def test_renew_expire_is_not_set(self):
+        lock = sherlock.lock.RedisLock(self.lock_name, client=self.client, expire=None)
+        self.assertTrue(lock.acquire())
+        self.assertTrue(lock.renew())
+        self.assertEqual(self.client.ttl(self.lock_name), -1)
 
     def test_renew_expired(self):
         lock = sherlock.RedisLock(self.lock_name, client=self.client, expire=1)
@@ -495,12 +503,12 @@ class TestKubernetesLock(unittest.TestCase):
 
 class TestFileLock(unittest.TestCase):
     def setUp(self):
-        self.client = pathlib.Path("/tmp/sherlock")
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.client = pathlib.Path(self._tmpdir.name)
         self.lock_name = "test-lock"
-        self.k8s_namespace = "default"
 
     def _load_file(self, key_name):
-        with (self.client / key_name).with_suffix(".json").open("r") as f:
+        with (self.client / f"{key_name}.json").open("r") as f:
             return json.load(f)
 
     def test_acquire(self):
@@ -597,7 +605,7 @@ class TestFileLock(unittest.TestCase):
         file = self._load_file(self.lock_name)
         self.assertEqual(
             file["expiry_time"],
-            datetime.datetime.max.astimezone(datetime.timezone.utc).isoformat(),
+            datetime.datetime.max.replace(tzinfo=datetime.UTC).isoformat(),
         )
         self.assertTrue(lock.locked())
 
@@ -713,5 +721,4 @@ class TestFileLock(unittest.TestCase):
             lock.renew()
 
     def tearDown(self):
-        for file in self.client.iterdir():
-            file.unlink()
+        self._tmpdir.cleanup()

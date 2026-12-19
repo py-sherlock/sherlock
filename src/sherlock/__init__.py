@@ -228,6 +228,7 @@ Distributed Locking in Other Languages
 """  # noqa: disable=E501
 
 import pathlib
+import tempfile
 
 # Import important Lock classes
 from . import lock
@@ -308,18 +309,15 @@ class _Backends(object):
     except ImportError:
         pass
 
-    try:
-        FILE = {
-            "name": "FILE",
-            "library": "pathlib",
-            "client_class": pathlib.Path,
-            "lock_class": "FileLock",
-            "default_args": ("/tmp/sherlock",),
-            "default_kwargs": {},
-        }
-        _valid_backends.append(FILE)
-    except ImportError:
-        pass
+    FILE = {
+        "name": "FILE",
+        "library": "pathlib",
+        "client_class": pathlib.Path,
+        "lock_class": "FileLock",
+        "default_args": (pathlib.Path(tempfile.gettempdir()) / "sherlock",),
+        "default_kwargs": {},
+    }
+    _valid_backends.append(FILE)
 
     def register(
         self,
@@ -328,7 +326,7 @@ class _Backends(object):
         library,
         client_class,
         default_args=(),
-        default_kwargs={},
+        default_kwargs=None,
     ):
         """
         Register a custom backend.
@@ -375,7 +373,7 @@ class _Backends(object):
 
         if not issubclass(lock_class, lock.BaseLock):
             raise ValueError(
-                "lock_class parameter must be a sub-class of " "sherlock.lock.BaseLock"
+                "lock_class parameter must be a sub-class of sherlock.lock.BaseLock"
             )
         setattr(
             self,
@@ -386,7 +384,7 @@ class _Backends(object):
                 "library": library,
                 "client_class": client_class,
                 "default_args": default_args,
-                "default_kwargs": default_kwargs,
+                "default_kwargs": {} if default_kwargs is None else dict(default_kwargs),
             },
         )
 
@@ -475,17 +473,14 @@ class _Configuration(object):
     @backend.setter
     def backend(self, val):
         if val not in backends.valid_backends:
-            backend_names = list(
-                map(
-                    lambda x: "sherlock.backends.%s" % x["name"],
-                    backends.valid_backends,
-                )
-            )
-            error_str = ", ".join(backend_names[:-1])
-            backend_names = "%s and %s" % (error_str, backend_names[-1])
-            raise ValueError(
-                "Invalid backend. Valid backends are: " "%s." % backend_names
-            )
+            backend_names = [
+                f"sherlock.backends.{b['name']}" for b in backends.valid_backends
+            ]
+            if len(backend_names) > 1:
+                formatted = f"{', '.join(backend_names[:-1])} and {backend_names[-1]}"
+            else:
+                formatted = backend_names[0] if backend_names else "(none)"
+            raise ValueError(f"Invalid backend. Valid backends are: {formatted}.")
 
         self._backend = val
 
@@ -511,21 +506,25 @@ class _Configuration(object):
     def client(self, val):
         # When backend is set, check client type
         if self.backend is not None:
-            exc_msg = (
-                "Only a client of the %s library can be used "
-                "when using %s as the backend store option."
+            valid_classes = self.backend.get(
+                "valid_client_classes", self.backend["client_class"]
             )
-            if isinstance(val, self.backend["client_class"]):
+            if isinstance(val, valid_classes):
                 self._client = val
             else:
                 raise ValueError(
-                    exc_msg % (self.backend["library"], self.backend["name"])
+                    f"Only a client of the {self.backend['library']} library can be "
+                    f"used when using {self.backend['name']} as the backend store option."
                 )
         else:
             for backend in backends.valid_backends:
-                if isinstance(val, backend["client_class"]):
+                valid_classes = backend.get(
+                    "valid_client_classes", backend["client_class"]
+                )
+                if isinstance(val, valid_classes):
                     self._client = val
                     self.backend = backend
+                    break
             if self._client is None:
                 raise ValueError(
                     "The provided object is not a valid client object."

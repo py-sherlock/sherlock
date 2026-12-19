@@ -67,11 +67,28 @@ class TestBaseLock(unittest.TestCase):
     def test_acquire_obeys_retry_interval(self):
         lock = sherlock.lock.BaseLock("123", timeout=0.5, retry_interval=0.1)
         lock._acquire = Mock(return_value=False)
-        try:
-            lock.acquire()
-        except sherlock.LockTimeoutException:
-            pass
+        now = [0.0]
+
+        def fake_monotonic():
+            return now[0]
+
+        def fake_sleep(seconds):
+            now[0] += seconds
+
+        with (
+            patch("sherlock.lock.time.monotonic", side_effect=fake_monotonic),
+            patch("sherlock.lock.time.sleep", side_effect=fake_sleep) as mock_sleep,
+        ):
+            self.assertRaises(sherlock.LockTimeoutException, lock.acquire)
+
         self.assertEqual(lock._acquire.call_count, 6)
+        self.assertEqual(mock_sleep.call_count, 5)
+
+    def test_acquire_with_zero_timeout_tries_once(self):
+        lock = sherlock.lock.BaseLock("123", timeout=0, retry_interval=0.1)
+        lock._acquire = Mock(return_value=False)
+        self.assertRaises(sherlock.LockTimeoutException, lock.acquire)
+        self.assertEqual(lock._acquire.call_count, 1)
 
     def test_deleting_lock_object_releases_the_lock(self):
         lock = sherlock.lock.BaseLock("123")
@@ -146,6 +163,16 @@ class TestRedisLock(unittest.TestCase):
         sherlock.configure(namespace="global_namespace")
         lock = sherlock.lock.RedisLock(name)
         self.assertEqual(lock._key_name, "global_namespace_%s" % name)
+
+    def test_renew_with_no_expire_passes_sentinel(self):
+        client = Mock()
+        renew_script = Mock(return_value=1)
+        client.register_script.return_value = renew_script
+        lock = sherlock.lock.RedisLock("lock", client=client, expire=None)
+        lock._owner = "owner-id"
+
+        self.assertTrue(lock.renew())
+        renew_script.assert_called_once_with(keys=["lock"], args=["owner-id", -1])
 
 
 class TestMCLock(unittest.TestCase):
@@ -435,6 +462,35 @@ class TestKubernetesLock(unittest.TestCase):
             lock.release,
         )
 
+    @patch("kubernetes.client.CoordinationV1Api")
+    def test_renew_replace_conflict_returns_false(self, mock_client):
+        name = "lock"
+        k8s_namespace = "default"
+
+        lock = sherlock.lock.KubernetesLock(
+            name,
+            k8s_namespace,
+            client=mock_client,
+        )
+        lock._owner = "test-identity"
+
+        now = lock._now()
+        lease = kubernetes.client.V1Lease(
+            metadata=kubernetes.client.V1ObjectMeta(name=name, namespace=k8s_namespace),
+            spec=kubernetes.client.V1LeaseSpec(
+                acquire_time=now,
+                holder_identity=lock._owner,
+                lease_duration_seconds=60,
+                renew_time=now,
+            ),
+        )
+        mock_client.read_namespaced_lease.return_value = lease
+        mock_client.replace_namespaced_lease.side_effect = (
+            kubernetes.client.exceptions.ApiException(reason="Conflict")
+        )
+
+        self.assertFalse(lock.renew())
+
 
 class TestFileLock(unittest.TestCase):
     def setUp(self):
@@ -465,3 +521,11 @@ class TestFileLock(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             lock = sherlock.lock.FileLock(name, client=pathlib.Path(tmpdir))
         self.assertEqual(lock._key_name, "global_namespace_%s" % name)
+
+    def test_lock_name_with_dots_preserves_full_name(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lock_a = sherlock.lock.FileLock("svc.a", client=pathlib.Path(tmpdir))
+            lock_b = sherlock.lock.FileLock("svc.b", client=pathlib.Path(tmpdir))
+            self.assertNotEqual(lock_a._data_file, lock_b._data_file)
+            self.assertEqual(lock_a._data_file.name, "svc.a.json")
+            self.assertEqual(lock_b._data_file.name, "svc.b.json")
