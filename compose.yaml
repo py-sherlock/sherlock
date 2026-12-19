@@ -30,7 +30,7 @@ services:
       retries: 10
 
   k3s:
-    image: rancher/k3s:v1.31.4-k3s1
+    image: rancher/k3s:v1.37.3-k3s1
     command:
       - server
       - --disable=traefik
