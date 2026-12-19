@@ -172,6 +172,25 @@ class TestRedisLockIntegration:
         ):
             lock.renew()
 
+    def test_stale_holder_cannot_renew_or_release_successor_lock(
+        self, redis_client: redis.Redis
+    ) -> None:
+        lock_a = sherlock.RedisLock("test_lock", client=redis_client, expire=1)
+        lock_b = sherlock.RedisLock("test_lock", client=redis_client, expire=30)
+
+        assert lock_a.acquire() is True
+        time.sleep(2)
+        assert lock_b.acquire() is True
+
+        assert lock_a.renew() is False
+        with pytest.raises(sherlock.LockException):
+            lock_a.release()
+
+        assert lock_b.locked() is True
+        assert lock_b.renew() is True
+        lock_b.release()
+        assert lock_b.locked() is False
+
 
 class TestValkeyLockIntegration:
     def test_acquire(self, valkey_client: valkey.Valkey) -> None:
@@ -280,6 +299,25 @@ class TestValkeyLockIntegration:
         ):
             lock.renew()
 
+    def test_stale_holder_cannot_renew_or_release_successor_lock(
+        self, valkey_client: valkey.Valkey
+    ) -> None:
+        lock_a = sherlock.ValkeyLock("test_lock", client=valkey_client, expire=1)
+        lock_b = sherlock.ValkeyLock("test_lock", client=valkey_client, expire=30)
+
+        assert lock_a.acquire() is True
+        time.sleep(2)
+        assert lock_b.acquire() is True
+
+        assert lock_a.renew() is False
+        with pytest.raises(sherlock.LockException):
+            lock_a.release()
+
+        assert lock_b.locked() is True
+        assert lock_b.renew() is True
+        lock_b.release()
+        assert lock_b.locked() is False
+
 
 class TestMCLockIntegration:
     def test_acquire(self, memcached_client: pylibmc.Client) -> None:
@@ -366,6 +404,25 @@ class TestMCLockIntegration:
             sherlock.LockException, match=r"Lock was not set by this process\."
         ):
             lock.renew()
+
+    def test_stale_holder_cannot_renew_or_release_successor_lock(
+        self, memcached_client: pylibmc.Client
+    ) -> None:
+        lock_a = sherlock.MCLock("test_lock", client=memcached_client, expire=1)
+        lock_b = sherlock.MCLock("test_lock", client=memcached_client, expire=30)
+
+        assert lock_a.acquire() is True
+        time.sleep(2)
+        assert lock_b.acquire() is True
+
+        assert lock_a.renew() is False
+        with pytest.raises(sherlock.LockException):
+            lock_a.release()
+
+        assert lock_b.locked() is True
+        assert lock_b.renew() is True
+        lock_b.release()
+        assert lock_b.locked() is False
 
 
 class TestKubernetesLockIntegration:
@@ -533,3 +590,21 @@ class TestKubernetesLockIntegration:
             sherlock.LockException, match=r"Lock was not set by this process\."
         ):
             lock.renew()
+
+    def test_stale_holder_cannot_renew_or_release_successor_lock(
+        self, k8s_client: kubernetes.client.CoordinationV1Api
+    ) -> None:
+        lock_a = sherlock.KubernetesLock("test-lock", "default", expire=1)
+        lock_b = sherlock.KubernetesLock("test-lock", "default", expire=30)
+
+        assert lock_a.acquire() is True
+        time.sleep(2)
+        assert lock_b.acquire() is True
+
+        assert lock_a.renew() is False
+        lock_a.release()
+
+        assert lock_b.locked() is True
+        assert lock_b.renew() is True
+        lock_b.release()
+        assert lock_b.locked() is False

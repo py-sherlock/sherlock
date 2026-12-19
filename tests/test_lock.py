@@ -541,6 +541,26 @@ class TestFileLock:
         assert max_active == 1
         assert counter == 30
 
+    def test_stale_holder_cannot_renew_or_release_successor_lock(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        lock_a = sherlock.FileLock("shared-lock", client=tmp_path, expire=0.1)
+        lock_b = sherlock.FileLock("shared-lock", client=tmp_path, expire=30)
+
+        assert lock_a.acquire() is True
+        # Pause Worker A beyond its lease expiry
+        time.sleep(0.15)
+        assert lock_b.acquire() is True
+
+        # Worker A resumes: cannot renew or release Worker B's lock
+        assert lock_a.renew() is False
+        lock_a.release()
+
+        assert lock_b.locked() is True
+        assert lock_b.renew() is True
+        lock_b.release()
+        assert lock_b.locked() is False
+
 
 @pytest.mark.parametrize(
     ("lock_cls", "args", "missing_module", "expected_extra"),
