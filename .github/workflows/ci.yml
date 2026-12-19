@@ -46,7 +46,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t"]
         include:
           - os: macos-latest
             python-version: "3.15"
@@ -62,13 +62,13 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
 
-      - name: Install dependencies (Unix)
-        if: runner.os != 'Windows'
-        run: uv sync --locked --all-extras --all-groups
+      - name: Install dependencies (all extras)
+        if: runner.os != 'Windows' && !endsWith(matrix.python-version, 't')
+        run: uv sync --locked --all-extras --group test
 
-      - name: Install dependencies (Windows)
-        if: runner.os == 'Windows'
-        run: uv sync --locked --extra filelock --extra redis --extra kubernetes --all-groups
+      - name: Install dependencies (without pylibmc)
+        if: runner.os == 'Windows' || endsWith(matrix.python-version, 't')
+        run: uv sync --locked --extra filelock --extra redis --extra kubernetes --group test
 
       - name: Run unit tests
         run: uv run pytest -m "not integration" --ignore=tests/integration

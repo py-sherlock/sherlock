@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import datetime
 import json
 import pathlib
@@ -487,6 +488,35 @@ class TestFileLock:
         assert data_file.exists()
         del lock
         assert not data_file.exists()
+
+    def test_concurrent_threads_mutual_exclusion(self, tmp_path: pathlib.Path) -> None:
+        active = 0
+        max_active = 0
+        counter = 0
+
+        def worker() -> None:
+            nonlocal active, max_active, counter
+            for _ in range(5):
+                with sherlock.FileLock(
+                    "concurrent-lock",
+                    client=tmp_path,
+                    timeout=10,
+                    retry_interval=0.005,
+                ):
+                    active += 1
+                    max_active = max(max_active, active)
+                    current = counter
+                    time.sleep(0.002)
+                    counter = current + 1
+                    active -= 1
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futures = [pool.submit(worker) for _ in range(6)]
+            for future in futures:
+                future.result()
+
+        assert max_active == 1
+        assert counter == 30
 
 
 @pytest.mark.parametrize(
