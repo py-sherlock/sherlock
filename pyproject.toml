@@ -47,12 +47,8 @@ dev = [
     "isort>=5.10.1",
     "mypy>=0.981",
     "pycodestyle>=2.9.1",
-    "pytest>=7.1.2",
-    "pytest-cov>=3.0.0",
-    "tox>=4.12.1",
-    "tox-docker>=5.0.0",
-    "tox-gh-actions>=3.5.0",
-    "tox-uv>=1.29.0",
+    "pytest>=8.0",
+    "pytest-cov>=6.0",
     "types-filelock>=3.2.7",
     "types-redis>=4.3.21",
 ]
@@ -67,3 +63,17 @@ build-backend = "hatchling.build"
 [tool.isort]
 profile = "black"
 src_paths = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+markers = [
+    "integration: tests requiring external services (Redis, Memcached, Kubernetes)",
+]
+
+[tool.coverage.run]
+source = ["sherlock"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true

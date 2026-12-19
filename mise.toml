@@ -9,4 +9,10 @@ idiomatic_version_file_enable_tools = ["python"]
 _.python.venv = { path = ".venv", create = true }
 
 [tasks.bootstrap]
-run = ["mise install", "uv sync --locked --all-groups"]
+run = ["mise install", "uv sync --locked --all-extras --all-groups"]
+
+[tasks.test]
+run = "uv run pytest -m 'not integration'"
+
+[tasks.test-integration]
+run = "uv run pytest -m integration"
