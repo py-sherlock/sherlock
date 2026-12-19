@@ -69,9 +69,6 @@ jobs:
           python-version: ${{ matrix.py }}
           enable-cache: true
 
-      - name: Install libmemcached-dev
-        run: sudo apt-get update && sudo apt-get install -y libmemcached-dev
-
       - name: Install sherlock
         run: uv sync --locked --all-extras
 

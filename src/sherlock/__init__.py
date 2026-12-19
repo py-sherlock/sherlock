@@ -267,7 +267,7 @@ class _Backends(object):
         REDIS = {
             "name": "REDIS",
             "library": "redis",
-            "client_class": redis.StrictRedis,
+            "client_class": redis.Redis,
             "lock_class": "RedisLock",
             "default_args": (),
             "default_kwargs": {},

@@ -26,15 +26,12 @@ classifiers = [
 
 [project.optional-dependencies]
 all = [
-    "filelock>=3.7.1,<4",
-    "kubernetes>=24.2.0,<25",
-    "redis>=4.3.4,<5",
-    "pylibmc>=1.6.1,<2",
+    "sherlock[filelock,kubernetes,memcached,redis]",
 ]
-filelock = ["filelock>=3.7.1,<4"]
-kubernetes = ["kubernetes>=24.2.0,<25"]
-redis = ["redis>=4.3.4,<5"]
-memcached = ["pylibmc>=1.6.1,<2"]
+filelock = ["filelock>=3.12"]
+kubernetes = ["kubernetes>=28.0"]
+redis = ["redis>=5.0"]
+memcached = ["pylibmc>=1.8.0"]
 
 [project.urls]
 Homepage = "https://github.com/py-sherlock/sherlock"

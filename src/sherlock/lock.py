@@ -460,7 +460,7 @@ class RedisLock(BaseLock):
         super(RedisLock, self).__init__(lock_name, **kwargs)
 
         if self.client is None:
-            self.client = redis.StrictRedis(host="localhost", port=6379, db=0)
+            self.client = redis.Redis(host="localhost", port=6379, db=0)
 
         self._owner = None
 
