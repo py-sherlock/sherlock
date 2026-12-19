@@ -282,6 +282,24 @@ class TestRedisLockIntegration:
         assert lock._owner is None
         assert lock.fencing_token is None
 
+    def test_fencing_token_remains_strictly_increasing_past_2_pow_53(
+        self, redis_client: redis.Redis
+    ) -> None:
+        boundary = 2**53
+        redis_client.set("{test_lock}:fencing_token", str(boundary - 1))
+        lock = sherlock.RedisLock(
+            "test_lock", client=redis_client, expire=30, fencing=True
+        )
+
+        tokens: list[int] = []
+        for _ in range(3):
+            assert lock.acquire(blocking=False) is True
+            assert lock.fencing_token is not None
+            tokens.append(lock.fencing_token)
+            lock.release()
+
+        assert tokens == [boundary, boundary + 1, boundary + 2]
+
 
 class TestValkeyLockIntegration:
     def test_acquire(self, valkey_client: valkey.Valkey) -> None:
@@ -489,6 +507,24 @@ class TestValkeyLockIntegration:
         assert valkey_client.get("test_lock") is None
         assert lock._owner is None
         assert lock.fencing_token is None
+
+    def test_fencing_token_remains_strictly_increasing_past_2_pow_53(
+        self, valkey_client: valkey.Valkey
+    ) -> None:
+        boundary = 2**53
+        valkey_client.set("{test_lock}:fencing_token", str(boundary - 1))
+        lock = sherlock.ValkeyLock(
+            "test_lock", client=valkey_client, expire=30, fencing=True
+        )
+
+        tokens: list[int] = []
+        for _ in range(3):
+            assert lock.acquire(blocking=False) is True
+            assert lock.fencing_token is not None
+            tokens.append(lock.fencing_token)
+            lock.release()
+
+        assert tokens == [boundary, boundary + 1, boundary + 2]
 
 
 class TestMCLockIntegration:

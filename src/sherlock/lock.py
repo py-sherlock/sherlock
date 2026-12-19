@@ -302,7 +302,8 @@ class _RedisProtocolLock(BaseLock):
     if redis.call('EXISTS', KEYS[1]) == 1 then
         return 0
     end
-    local token = redis.call('INCR', KEYS[2])
+    redis.call('INCR', KEYS[2])
+    local token = redis.call('GET', KEYS[2])
     if ARGV[2] == '-1' then
         redis.call('SET', KEYS[1], ARGV[1], 'NX')
     else

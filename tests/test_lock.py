@@ -336,6 +336,24 @@ class TestRedisLock:
         lock.release()
         assert lock.fencing_token is None
 
+    def test_acquire_preserves_precision_above_2_pow_53_from_decimal_string(
+        self,
+    ) -> None:
+        client = Mock()
+        above_2_53 = (2**53) + 1
+        acquire_script = Mock(return_value=str(above_2_53).encode("ascii"))
+        release_script = Mock(return_value=1)
+        renew_script = Mock(return_value=1)
+        client.register_script.side_effect = [
+            acquire_script,
+            release_script,
+            renew_script,
+        ]
+        lock = sherlock.RedisLock("lock", client=client, expire=30, fencing=True)
+
+        assert lock.acquire(blocking=False) is True
+        assert lock.fencing_token == above_2_53
+
 
 class TestValkeyLock:
     def test_key_names_without_and_with_namespace(self) -> None:
