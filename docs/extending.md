@@ -11,6 +11,8 @@ Implement four methods on your `BaseLock` subclass:
 - `_renew(self) -> bool` — Extend the lock's expiration if still held by this instance (raise `LockNotOwnedException` if not currently owned, or `LockBackendException` on backend/transport failures).
 - `_locked` (property returning `bool`) — Return whether the lock is currently held (raise `LockBackendException` on backend/transport failures).
 
+If your backend supports monotonic fencing tokens, inspect `self.fencing` (`bool`, default `False`), set `self._fencing_token` to the new integer token on acquisition when `self.fencing` is `True`, and reset it to `None` whenever ownership is cleared in `_release()`. If your backend cannot support fencing tokens, raise `ValueError` in `__init__` when `self.fencing` is `True`.
+
 `BaseLock` automatically provides blocking retries with `timeout`/`retry_interval`, `acquire()`, `release()`, `renew()`, `locked()`, and `with` context manager support.
 
 ```python

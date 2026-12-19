@@ -216,7 +216,15 @@ class _Backends:
 
 class _Configuration:
     _CONFIGURABLE_KEYS: ClassVar[frozenset[str]] = frozenset(
-        {"backend", "client", "namespace", "expire", "timeout", "retry_interval"}
+        {
+            "backend",
+            "client",
+            "namespace",
+            "expire",
+            "timeout",
+            "retry_interval",
+            "fencing",
+        }
     )
 
     def __init__(self) -> None:
@@ -226,6 +234,7 @@ class _Configuration:
         self.expire: float | None = 60
         self.timeout: float = 10
         self.retry_interval: float = 0.1
+        self.fencing: bool = False
 
     def reset(self) -> None:
         """Reset all global configuration options to their defaults."""
@@ -235,6 +244,7 @@ class _Configuration:
         self.expire = 60
         self.timeout = 10
         self.retry_interval = 0.1
+        self.fencing = False
 
     @property
     def backend(self) -> BackendSpec | None:
@@ -324,6 +334,8 @@ def configure(**kwargs: Any) -> None:
             lock.
         retry_interval (float): Default sleep interval in seconds between
             acquire retries.
+        fencing (bool): Whether to issue monotonic fencing tokens on lock
+            acquisition (default `False`).
 
     Raises:
         AttributeError: If an unknown configuration key is provided.

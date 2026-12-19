@@ -8,7 +8,7 @@ Sherlock supports five built-in backends via optional extras. For a detailed com
 - **Backend constant:** `sherlock.backends.REDIS`
 - **Default client:** `redis.Redis(host="localhost", port=6379, db=0)`
 
-`RedisLock` uses atomic Lua scripts (`SETNX`/`EXPIRE`, owner-checked `DEL`, and owner-checked `EXPIRE`/`PERSIST`) and is compatible with Redis Cluster via `KEYS`/`ARGV`.
+`RedisLock` uses atomic Lua scripts (`SETNX`/`EXPIRE`, owner-checked `DEL`, and owner-checked `EXPIRE`/`PERSIST`) and is compatible with Redis Cluster via `KEYS`/`ARGV`. Pass `fencing=True` (or `sherlock.configure(fencing=True)`) to atomically increment a Cluster hash-tag-aligned counter key (`{<key>}:fencing_token`) on acquisition.
 
 ```python
 import redis
@@ -59,7 +59,7 @@ with MCLock("my_lock", client=client, expire=30):
 - **Backend constant:** `sherlock.backends.KUBERNETES`
 - **Default client:** `kubernetes.client.CoordinationV1Api()` (loaded via `kubernetes.config.load_config()`)
 
-`KubernetesLock` stores locks as `coordination.k8s.io/v1` `Lease` objects and uses optimistic concurrency via `.metadata.resource_version`.
+`KubernetesLock` stores locks as `coordination.k8s.io/v1` `Lease` objects and uses optimistic concurrency via `.metadata.resource_version`. With `fencing=True`, it exposes the integer `resource_version` (etcd's Raft-backed revision) as `lock.fencing_token`.
 
 !!! note "RFC 1123 Naming"
     `lock_name`, `k8s_namespace`, and `namespace` must each be valid RFC 1123 DNS labels (lowercase/uppercase alphanumeric characters and `-`, 1–63 characters, not starting/ending with `-`, not purely numeric).
@@ -77,7 +77,7 @@ with KubernetesLock("my-lock", k8s_namespace="default", expire=30):
 - **Backend constant:** `sherlock.backends.FILE`
 - **Default client:** `pathlib.Path(tempfile.gettempdir()) / "sherlock"`
 
-`FileLock` coordinates processes on the same host (or shared filesystem supporting advisory locks) using a `.lock` mutex file paired with a `.json` metadata file storing owner and UTC expiry timestamps.
+`FileLock` coordinates processes on the same host (or shared filesystem supporting advisory locks) using a `.lock` mutex file paired with a `.json` metadata file storing owner and UTC expiry timestamps (plus a `.token` file persisting monotonic fencing tokens when `fencing=True`).
 
 ```python
 from pathlib import Path
