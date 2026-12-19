@@ -4,9 +4,9 @@ version = "0.4.1"
 description = "Distributed inter-process locks with a choice of backend"
 authors = [{ name = "Vaidik Kapoor", email = "kapoor.vaidik@gmail.com" }]
 requires-python = ">=3.11"
-readme = "README.rst"
+readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE*"]
+license-files = ["LICENSE"]
 maintainers = [
     { name = "Vaidik Kapoor", email = "kapoor.vaidik@gmail.com" },
     { name = "Judah Rand", email = "17158624+judahrand@users.noreply.github.com" },
