@@ -32,6 +32,12 @@ class TestBaseLock:
         override = sherlock.BaseLock("lockname", fencing=False)
         assert override.fencing is False
 
+    def test_init_explicit_none_namespace_overrides_global(self) -> None:
+        sherlock.configure(namespace="global_namespace")
+        assert sherlock.BaseLock("lockname").namespace == "global_namespace"
+        assert sherlock.BaseLock("lockname", namespace=None).namespace is None
+        assert sherlock.BaseLock("lockname", namespace="").namespace is None
+
     def test_init_does_not_use_global_default_for_client_obj(self) -> None:
         client_obj = redis.Redis()
         sherlock.configure(client=client_obj)
