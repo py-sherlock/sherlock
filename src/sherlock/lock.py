@@ -6,6 +6,7 @@ import contextlib
 import datetime
 import importlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -38,6 +39,17 @@ __all__ = [
 ]
 
 _RFC_1123_DNS_LABEL = re.compile(r"^(?![0-9]+$)(?!-)[a-zA-Z0-9-]{1,63}(?<!-)$")
+
+
+def _validate_expire(expire: float | None) -> float | None:
+    """Validate that a lock expiry duration is None or a positive finite number."""
+    if expire is None:
+        return None
+    if isinstance(expire, bool) or not isinstance(expire, (int, float)):
+        raise ValueError("expire must be a positive finite number or None.")
+    if not math.isfinite(expire) or expire <= 0:
+        raise ValueError("expire must be a positive finite number or None.")
+    return expire
 
 
 class LockException(Exception):
@@ -83,7 +95,9 @@ class BaseLock:
         self.namespace: str | None = (
             kwargs["namespace"] if kwargs.get("namespace") else _configuration.namespace
         )
-        self.expire: float | None = kwargs.get("expire", _configuration.expire)
+        self.expire: float | None = _validate_expire(
+            kwargs.get("expire", _configuration.expire)
+        )
         self.timeout: float = kwargs.get("timeout", _configuration.timeout)
         self.retry_interval: float = kwargs.get(
             "retry_interval", _configuration.retry_interval
@@ -283,21 +297,28 @@ class _RedisProtocolLock(BaseLock):
     """Shared Lua-script lock implementation for Redis-protocol backends."""
 
     _acquire_script = """
-    local result = redis.call('SETNX', KEYS[1], ARGV[1])
-    local expire = tonumber(ARGV[2])
-    if result == 1 and expire ~= -1 then
-        redis.call('EXPIRE', KEYS[1], expire)
+    local expire_ms = tonumber(ARGV[2])
+    local ok
+    if expire_ms == -1 then
+        ok = redis.call('SET', KEYS[1], ARGV[1], 'NX')
+    else
+        ok = redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', expire_ms)
     end
-    return result
+    if ok then
+        return 1
+    end
+    return 0
     """
 
     _acquire_fencing_script = """
-    local result = redis.call('SETNX', KEYS[1], ARGV[1])
-    if result == 1 then
-        local expire = tonumber(ARGV[2])
-        if expire ~= -1 then
-            redis.call('EXPIRE', KEYS[1], expire)
-        end
+    local expire_ms = tonumber(ARGV[2])
+    local ok
+    if expire_ms == -1 then
+        ok = redis.call('SET', KEYS[1], ARGV[1], 'NX')
+    else
+        ok = redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', expire_ms)
+    end
+    if ok then
         return redis.call('INCR', KEYS[2])
     end
     return 0
@@ -315,9 +336,9 @@ class _RedisProtocolLock(BaseLock):
     _renew_script = """
     local result = 0
     if redis.call('GET', KEYS[1]) == ARGV[1] then
-        local expire = tonumber(ARGV[2])
-        if expire ~= -1 then
-            redis.call('EXPIRE', KEYS[1], expire)
+        local expire_ms = tonumber(ARGV[2])
+        if expire_ms ~= -1 then
+            redis.call('PEXPIRE', KEYS[1], expire_ms)
         else
             redis.call('PERSIST', KEYS[1])
         end
@@ -362,15 +383,21 @@ class _RedisProtocolLock(BaseLock):
             )
         return f"{{{key}}}:fencing_token"
 
+    def _expire_ms(self) -> int:
+        expire = _validate_expire(self.expire)
+        if expire is None:
+            return -1
+        return math.ceil(expire * 1000)
+
     def _acquire(self) -> bool:
         self._fencing_token = None
         owner = str(uuid.uuid4())
-        expire = -1 if self.expire is None else self.expire
+        expire_ms = self._expire_ms()
         if self.fencing:
             try:
                 token = self._acquire_func(
                     keys=[self._key_name, self._fencing_token_key],
-                    args=[owner, expire],
+                    args=[owner, expire_ms],
                 )
             except self._backend_errors as exc:
                 raise LockBackendException(
@@ -383,7 +410,9 @@ class _RedisProtocolLock(BaseLock):
             return True
 
         try:
-            acquired = self._acquire_func(keys=[self._key_name], args=[owner, expire])
+            acquired = self._acquire_func(
+                keys=[self._key_name], args=[owner, expire_ms]
+            )
         except self._backend_errors as exc:
             raise LockBackendException("Backend error while acquiring lock.") from exc
         if acquired != 1:
@@ -415,10 +444,10 @@ class _RedisProtocolLock(BaseLock):
         if self._owner is None:
             raise LockNotOwnedException("Lock was not set by this process.")
 
-        expire = -1 if self.expire is None else self.expire
+        expire_ms = self._expire_ms()
         try:
             renewed = self._renew_func(
-                keys=[self._key_name], args=[self._owner, expire]
+                keys=[self._key_name], args=[self._owner, expire_ms]
             )
         except self._backend_errors as exc:
             raise LockBackendException("Backend error while renewing lock.") from exc
@@ -513,11 +542,16 @@ class MCLock(BaseLock):
             return f"{self.namespace}_{self.lock_name}"
         return self.lock_name
 
+    def _expire_seconds(self) -> int | None:
+        expire = _validate_expire(self.expire)
+        return math.ceil(expire) if expire is not None else None
+
     def _acquire(self) -> bool:
         owner = str(uuid.uuid4())
         args: list[Any] = [self._key_name, owner]
-        if self.expire is not None:
-            args.append(int(self.expire))
+        expire_seconds = self._expire_seconds()
+        if expire_seconds is not None:
+            args.append(expire_seconds)
 
         try:
             added = self.client.add(*args)
@@ -580,7 +614,8 @@ class MCLock(BaseLock):
                 ) from exc
 
             if resp is not None and cas is not None and resp == self._owner:
-                expire = int(self.expire) if self.expire is not None else 0
+                expire_seconds = self._expire_seconds()
+                expire = expire_seconds if expire_seconds is not None else 0
                 try:
                     return bool(
                         self.client.cas(self._key_name, self._owner, cas, time=expire)
@@ -598,8 +633,9 @@ class MCLock(BaseLock):
 
         if resp is not None and resp == self._owner:
             args: list[Any] = [self._key_name, self._owner]
-            if self.expire is not None:
-                args.append(int(self.expire))
+            expire_seconds = self._expire_seconds()
+            if expire_seconds is not None:
+                args.append(expire_seconds)
             try:
                 self.client.set(*args)
             except self._backend_errors as exc:
@@ -692,7 +728,8 @@ class KubernetesLock(BaseLock):
 
     @property
     def _lease_duration_seconds(self) -> int | None:
-        return int(self.expire) if self.expire is not None else None
+        expire = _validate_expire(self.expire)
+        return math.ceil(expire) if expire is not None else None
 
     def _expiry_time(self, lease: kubernetes.client.V1Lease) -> datetime.datetime:
         expiry_time = datetime.datetime.min.replace(tzinfo=datetime.UTC)
@@ -957,8 +994,9 @@ class FileLock(BaseLock):
         return datetime.datetime.now(tz=datetime.UTC)
 
     def _expiry_time(self) -> str:
-        if self.expire is not None:
-            expiry_time = self._now() + datetime.timedelta(seconds=self.expire)
+        expire = _validate_expire(self.expire)
+        if expire is not None:
+            expiry_time = self._now() + datetime.timedelta(seconds=expire)
         else:
             expiry_time = datetime.datetime.max.replace(tzinfo=datetime.UTC)
         return expiry_time.isoformat()

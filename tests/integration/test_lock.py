@@ -245,6 +245,26 @@ class TestRedisLockIntegration:
         assert lock_b.fencing_token > token_b
         lock_b.release()
 
+    @pytest.mark.parametrize("fencing", [False, True])
+    def test_subsecond_expire_uses_px_and_expires(
+        self, redis_client: redis.Redis, fencing: bool
+    ) -> None:
+        with pytest.raises(ValueError, match="positive finite number"):
+            sherlock.RedisLock(
+                "test_lock", client=redis_client, expire=0, fencing=fencing
+            )
+        assert redis_client.get("test_lock") is None
+
+        lock = sherlock.RedisLock(
+            "test_lock", client=redis_client, expire=0.5, fencing=fencing
+        )
+        assert lock.acquire(blocking=False) is True
+        pttl = redis_client.pttl("test_lock")
+        assert isinstance(pttl, int)
+        assert 0 < pttl <= 500
+        time.sleep(0.7)
+        assert lock.locked() is False
+
 
 class TestValkeyLockIntegration:
     def test_acquire(self, valkey_client: valkey.Valkey) -> None:
@@ -415,6 +435,26 @@ class TestValkeyLockIntegration:
         assert lock_b.fencing_token is not None
         assert lock_b.fencing_token > token_b
         lock_b.release()
+
+    @pytest.mark.parametrize("fencing", [False, True])
+    def test_subsecond_expire_uses_px_and_expires(
+        self, valkey_client: valkey.Valkey, fencing: bool
+    ) -> None:
+        with pytest.raises(ValueError, match="positive finite number"):
+            sherlock.ValkeyLock(
+                "test_lock", client=valkey_client, expire=0, fencing=fencing
+            )
+        assert valkey_client.get("test_lock") is None
+
+        lock = sherlock.ValkeyLock(
+            "test_lock", client=valkey_client, expire=0.5, fencing=fencing
+        )
+        assert lock.acquire(blocking=False) is True
+        pttl = valkey_client.pttl("test_lock")
+        assert isinstance(pttl, int)
+        assert 0 < pttl <= 500
+        time.sleep(0.7)
+        assert lock.locked() is False
 
 
 class TestMCLockIntegration:

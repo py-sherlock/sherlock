@@ -114,6 +114,13 @@ class TestConfiguration:
         assert sherlock._configuration.backend == sherlock.backends.FILE
         assert sherlock._configuration.client == tmp_path
 
+    @pytest.mark.parametrize(
+        "bad_expire", [0, -1, -0.5, float("nan"), float("inf"), float("-inf"), True]
+    )
+    def test_configure_rejects_invalid_expire(self, bad_expire: object) -> None:
+        with pytest.raises(ValueError, match="positive finite number"):
+            sherlock.configure(expire=bad_expire)
+
 
 def test_configure_updates_global_configuration() -> None:
     sherlock.configure(namespace="namespace")

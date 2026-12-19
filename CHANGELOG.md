@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Cast `ARGV[2]` to a number in `RedisLock` Lua scripts and pass `-1` when `expire=None` in `RedisLock.renew()` ([#74](https://github.com/py-sherlock/sherlock/pull/74)).
+- Validate `expire` (`> 0` and finite, or `None`) across `configure()` and all locks, and switch `RedisLock`/`ValkeyLock` to atomic `SET ... NX PX` / `PEXPIRE` (supporting sub-second TTLs without leaving stuck keys).
 - Fix `ValueError: year 10000 is out of range` in `FileLock._expiry_time()` and `KubernetesLock._expiry_time()` on non-UTC timezones ([#71](https://github.com/py-sherlock/sherlock/issues/71)).
 - Fix `KubernetesLock._renew()` raising `False` instead of returning `False` on lease replacement conflicts.
 - Clear `self._owner` on release in `KubernetesLock` and `FileLock`.

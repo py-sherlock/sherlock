@@ -38,6 +38,13 @@ class TestBaseLock:
         lock = sherlock.BaseLock("lockname")
         assert lock.client is None
 
+    @pytest.mark.parametrize(
+        "bad_expire", [0, -1, -0.5, float("nan"), float("inf"), float("-inf"), True]
+    )
+    def test_init_rejects_invalid_expire(self, bad_expire: object) -> None:
+        with pytest.raises(ValueError, match="positive finite number"):
+            sherlock.BaseLock("lockname", expire=bad_expire)
+
     def test_abstract_methods_raise_not_implemented(self) -> None:
         lock = sherlock.BaseLock("lock")
         with pytest.raises(NotImplementedError):
@@ -241,6 +248,36 @@ class TestRedisLock:
         with pytest.raises(ValueError, match="Redis Cluster hash tags"):
             sherlock.RedisLock("foo}bar", client=Mock(), fencing=True)
 
+    def test_subsecond_expire_passes_milliseconds_and_validates_on_mutate(
+        self,
+    ) -> None:
+        client = Mock()
+        acquire_script = Mock(return_value=1)
+        release_script = Mock(return_value=1)
+        renew_script = Mock(return_value=1)
+        client.register_script.side_effect = [
+            acquire_script,
+            release_script,
+            renew_script,
+        ]
+        lock = sherlock.RedisLock("lock", client=client, expire=0.5)
+
+        assert lock.acquire(blocking=False) is True
+        assert acquire_script.call_args.kwargs["args"][1] == 500
+        assert lock.renew() is True
+        assert renew_script.call_args.kwargs["args"][1] == 500
+
+        # Mutating expire to an invalid value fails before invoking Lua scripts
+        acquire_script.reset_mock()
+        renew_script.reset_mock()
+        lock.expire = 0
+        with pytest.raises(ValueError, match="positive finite number"):
+            lock.acquire(blocking=False)
+        acquire_script.assert_not_called()
+        with pytest.raises(ValueError, match="positive finite number"):
+            lock.renew()
+        renew_script.assert_not_called()
+
     def test_acquire_without_fencing_uses_single_key_and_no_token(self) -> None:
         client = Mock()
         acquire_script = Mock(return_value=1)
@@ -257,6 +294,7 @@ class TestRedisLock:
         assert lock.acquire(blocking=False) is True
         assert lock.fencing_token is None
         assert acquire_script.call_args.kwargs["keys"] == ["lock"]
+        assert acquire_script.call_args.kwargs["args"][1] == 30000
 
     def test_acquire_records_fencing_token_and_release_clears_it(self) -> None:
         client = Mock()
@@ -364,6 +402,14 @@ class TestMCLock:
         pytest.importorskip("pylibmc")
         with pytest.raises(ValueError, match="does not support fencing tokens"):
             sherlock.MCLock("lock", client=Mock(), fencing=True)
+
+    def test_subsecond_expire_rounds_up_to_one_second(self) -> None:
+        pytest.importorskip("pylibmc")
+        client = Mock()
+        client.add.return_value = True
+        lock = sherlock.MCLock("lock", client=client, expire=0.5)
+        assert lock.acquire(blocking=False) is True
+        assert client.add.call_args.args[2] == 1
 
     def test_acquire_release_and_cas_renew(self) -> None:
         pytest.importorskip("pylibmc")

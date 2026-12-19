@@ -8,7 +8,7 @@ Sherlock supports five built-in backends via optional extras. For a detailed com
 - **Backend constant:** `sherlock.backends.REDIS`
 - **Default client:** `redis.Redis(host="localhost", port=6379, db=0)`
 
-`RedisLock` uses atomic Lua scripts (`SETNX`/`EXPIRE`, owner-checked `DEL`, and owner-checked `EXPIRE`/`PERSIST`) and is compatible with Redis Cluster via `KEYS`/`ARGV`. Pass `fencing=True` (or `sherlock.configure(fencing=True)`) to atomically increment a Cluster hash-tag-aligned counter key (`{<key>}:fencing_token`) on acquisition.
+`RedisLock` uses atomic Lua scripts (`SET ... NX [PX]` for acquisition, owner-checked `DEL`, and owner-checked `PEXPIRE`/`PERSIST`) and is compatible with Redis Cluster via `KEYS`/`ARGV`. Pass `fencing=True` (or `sherlock.configure(fencing=True)`) to atomically increment a Cluster hash-tag-aligned counter key (`{<key>}:fencing_token`) on acquisition.
 
 ```python
 import redis

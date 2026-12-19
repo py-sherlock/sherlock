@@ -20,6 +20,7 @@ from .lock import (
     MCLock,
     RedisLock,
     ValkeyLock,
+    _validate_expire,
 )
 
 try:
@@ -231,7 +232,7 @@ class _Configuration:
         self._backend: BackendSpec | None = None
         self._client: Any = None
         self.namespace: str | None = None
-        self.expire: float | None = 60
+        self._expire: float | None = 60
         self.timeout: float = 10
         self.retry_interval: float = 0.1
         self.fencing: bool = False
@@ -241,10 +242,18 @@ class _Configuration:
         self._backend = None
         self._client = None
         self.namespace = None
-        self.expire = 60
+        self._expire = 60
         self.timeout = 10
         self.retry_interval = 0.1
         self.fencing = False
+
+    @property
+    def expire(self) -> float | None:
+        return self._expire
+
+    @expire.setter
+    def expire(self, val: float | None) -> None:
+        self._expire = _validate_expire(val)
 
     @property
     def backend(self) -> BackendSpec | None:
