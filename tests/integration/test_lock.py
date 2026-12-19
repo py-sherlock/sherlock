@@ -48,7 +48,7 @@ def memcached_client() -> Iterator[pylibmc.Client]:
     pylibmc = pytest.importorskip("pylibmc")
     host = os.getenv("MEMCACHED_HOST", "127.0.0.1")
     port = os.getenv("MEMCACHED_PORT", "11211")
-    client = pylibmc.Client([f"{host}:{port}"], binary=True)
+    client = pylibmc.Client([f"{host}:{port}"], binary=True, behaviors={"cas": True})
     yield client
     client.delete("test_lock")
     client.delete("ns_test_lock")

@@ -265,9 +265,10 @@ class TestMCLock:
         lock = sherlock.MCLock("lock")
         assert lock._key_name == "global_namespace_lock"
 
-    def test_acquire_release_and_renew(self) -> None:
+    def test_acquire_release_and_cas_renew(self) -> None:
         pytest.importorskip("pylibmc")
         client = Mock()
+        client.behaviors = {"cas": 1}
         client.add.return_value = True
         lock = sherlock.MCLock("lock", client=client, expire=30)
 
@@ -276,10 +277,11 @@ class TestMCLock:
         assert owner is not None
         client.add.assert_called_once_with("lock", owner, 30)
 
-        # Renew validates owner and updates TTL
-        client.get.return_value = owner
+        # Renew uses atomic gets + cas when CAS behavior is enabled
+        client.gets.return_value = (owner, 12345)
+        client.cas.return_value = True
         assert lock.renew() is True
-        client.set.assert_called_once_with("lock", owner, 30)
+        client.cas.assert_called_once_with("lock", owner, 12345, time=30)
 
         # Release validates owner and deletes
         client.get.return_value = owner
@@ -287,12 +289,35 @@ class TestMCLock:
         client.delete.assert_called_once_with("lock")
         assert lock._owner is None
 
+    def test_renew_cas_conflict_returns_false(self) -> None:
+        pytest.importorskip("pylibmc")
+        client = Mock()
+        client.behaviors = {"cas": 1}
+        lock = sherlock.MCLock("lock", client=client, expire=30)
+        lock._owner = "owner-id"
+        client.gets.return_value = ("owner-id", 12345)
+        client.cas.return_value = False
+
+        assert lock.renew() is False
+
+    def test_renew_falls_back_to_set_when_cas_disabled(self) -> None:
+        pytest.importorskip("pylibmc")
+        client = Mock()
+        client.behaviors = {}
+        lock = sherlock.MCLock("lock", client=client, expire=30)
+        lock._owner = "owner-id"
+        client.get.return_value = "owner-id"
+
+        assert lock.renew() is True
+        client.set.assert_called_once_with("lock", "owner-id", 30)
+
     def test_renew_returns_false_when_owned_by_another(self) -> None:
         pytest.importorskip("pylibmc")
         client = Mock()
+        client.behaviors = {"cas": 1}
         lock = sherlock.MCLock("lock", client=client, expire=30)
         lock._owner = "owner-id"
-        client.get.return_value = "other-owner"
+        client.gets.return_value = ("other-owner", 99)
 
         assert lock.renew() is False
 
@@ -315,6 +340,17 @@ class TestMCLock:
             lock.renew()
         with pytest.raises(sherlock.LockBackendException):
             lock.release()
+
+        client.behaviors = {"cas": 1}
+        client.gets.side_effect = pylibmc.Error("server down")
+        with pytest.raises(sherlock.LockBackendException):
+            lock.renew()
+
+        client.gets.side_effect = None
+        client.gets.return_value = ("owner-id", 12345)
+        client.cas.side_effect = pylibmc.Error("server down")
+        with pytest.raises(sherlock.LockBackendException):
+            lock.renew()
 
     def test_release_when_delete_returns_false_raises_lock_not_owned(self) -> None:
         pytest.importorskip("pylibmc")
