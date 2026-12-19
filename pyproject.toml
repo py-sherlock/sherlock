@@ -1,12 +1,12 @@
 [project]
 name = "sherlock"
-version = "0.4.1"
+version = "0.5.0"
 description = "Distributed inter-process locks with a choice of backend"
 authors = [{ name = "Vaidik Kapoor", email = "kapoor.vaidik@gmail.com" }]
 requires-python = ">=3.11"
-readme = "README.rst"
+readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE*"]
+license-files = ["LICENSE"]
 maintainers = [
     { name = "Vaidik Kapoor", email = "kapoor.vaidik@gmail.com" },
     { name = "Judah Rand", email = "17158624+judahrand@users.noreply.github.com" },
@@ -42,8 +42,14 @@ Issues = "https://github.com/py-sherlock/sherlock/issues"
 
 [dependency-groups]
 dev = [
+    { include-group = "docs" },
     { include-group = "lint" },
     { include-group = "test" },
+]
+docs = [
+    "mkdocs>=1.6",
+    "mkdocs-material>=9.6",
+    "mkdocstrings[python]>=0.28",
 ]
 lint = [
     "mypy>=1.14",

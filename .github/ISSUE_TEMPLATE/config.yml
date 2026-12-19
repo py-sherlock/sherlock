@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://py-sherlock.github.io/sherlock/
+    about: Read the Sherlock documentation and API reference.
+  - name: Security Vulnerability
+    url: https://github.com/py-sherlock/sherlock/security/advisories/new
+    about: Report a security issue privately via GitHub Security Advisories.

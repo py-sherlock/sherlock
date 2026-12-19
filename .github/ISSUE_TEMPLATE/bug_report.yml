@@ -1,0 +1,43 @@
+name: Bug report
+description: Report a bug in Sherlock
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A clear and concise description of the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction
+      description: Minimal code snippet or steps to reproduce the issue.
+      render: python
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Backend
+      options:
+        - Redis (RedisLock)
+        - Memcached (MCLock)
+        - Kubernetes (KubernetesLock)
+        - File (FileLock)
+        - Generic Lock / Configuration
+        - Custom backend
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: Environment
+      description: Sherlock version, Python version, OS, and backend client/server versions.
+      placeholder: "sherlock 0.5.0, Python 3.13, Linux, redis-py 5.x"
+    validations:
+      required: true
