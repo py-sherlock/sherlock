@@ -67,7 +67,8 @@ class TestRedisLock(unittest.TestCase):
         lock = sherlock.RedisLock(self.lock_name, client=self.client, expire=None)
         lock.acquire()
         time.sleep(2)
-        self.assertTrue(self.client.ttl(self.lock_name) < 0)
+        self.assertTrue(lock.locked())
+        self.assertEqual(self.client.ttl(self.lock_name), -1)
 
     def test_release(self):
         lock = sherlock.RedisLock(self.lock_name, client=self.client)
@@ -108,7 +109,13 @@ class TestRedisLock(unittest.TestCase):
     def test_renew(self):
         lock = sherlock.lock.RedisLock(self.lock_name, client=self.client, expire=3600)
         self.assertTrue(lock.acquire())
-        lock.renew()
+        self.assertTrue(lock.renew())
+
+    def test_renew_expire_is_not_set(self):
+        lock = sherlock.lock.RedisLock(self.lock_name, client=self.client, expire=None)
+        self.assertTrue(lock.acquire())
+        self.assertTrue(lock.renew())
+        self.assertEqual(self.client.ttl(self.lock_name), -1)
 
     def test_renew_expired(self):
         lock = sherlock.RedisLock(self.lock_name, client=self.client, expire=1)

@@ -411,8 +411,9 @@ class RedisLock(BaseLock):
 
     _acquire_script = """
     local result = redis.call('SETNX', KEYS[1], ARGV[1])
-    if result == 1 and ARGV[2] ~= -1 then
-        redis.call('EXPIRE', KEYS[1], ARGV[2])
+    local expire = tonumber(ARGV[2])
+    if result == 1 and expire ~= -1 then
+        redis.call('EXPIRE', KEYS[1], expire)
     end
     return result
     """
@@ -429,8 +430,9 @@ class RedisLock(BaseLock):
     _renew_script = """
     local result = 0
     if redis.call('GET', KEYS[1]) == ARGV[1] then
-        if ARGV[2] ~= -1 then
-            redis.call('EXPIRE', KEYS[1], ARGV[2])
+        local expire = tonumber(ARGV[2])
+        if expire ~= -1 then
+            redis.call('EXPIRE', KEYS[1], expire)
         else
             redis.call('PERSIST', KEYS[1])
         end
@@ -504,10 +506,8 @@ class RedisLock(BaseLock):
         if self._owner is None:
             raise LockException("Lock was not set by this process.")
 
-        if (
-            self._renew_func(keys=[self._key_name], args=[self._owner, self.expire])
-            != 1
-        ):
+        expire = -1 if self.expire is None else self.expire
+        if self._renew_func(keys=[self._key_name], args=[self._owner, expire]) != 1:
             return False
         return True
 

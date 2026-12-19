@@ -147,6 +147,16 @@ class TestRedisLock(unittest.TestCase):
         lock = sherlock.lock.RedisLock(name)
         self.assertEqual(lock._key_name, "global_namespace_%s" % name)
 
+    def test_renew_with_no_expire_passes_sentinel(self):
+        client = Mock()
+        renew_script = Mock(return_value=1)
+        client.register_script.return_value = renew_script
+        lock = sherlock.lock.RedisLock("lock", client=client, expire=None)
+        lock._owner = "owner-id"
+
+        self.assertTrue(lock.renew())
+        renew_script.assert_called_once_with(keys=["lock"], args=["owner-id", -1])
+
 
 class TestMCLock(unittest.TestCase):
     def setUp(self):
