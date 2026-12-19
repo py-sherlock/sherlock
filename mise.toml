@@ -11,6 +11,12 @@ _.python.venv = { path = ".venv", create = true }
 [tasks.bootstrap]
 run = ["mise install", "uv sync --locked --all-extras --all-groups"]
 
+[tasks.lint]
+run = ["uv run ruff check src tests", "uv run ruff format --check src tests"]
+
+[tasks.typecheck]
+run = "uv run mypy src"
+
 [tasks.test]
 run = "uv run pytest -m 'not integration'"
 

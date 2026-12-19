@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint
+    name: Lint & Typecheck
     runs-on: ubuntu-latest
 
     steps:
@@ -26,20 +26,17 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Install linting tools
-        run: uv sync --locked --only-dev
+      - name: Install dependencies
+        run: uv sync --locked --all-extras --group lint
 
-      - name: Run Black
-        run: uv run black --check src tests
+      - name: Run ruff check
+        run: uv run ruff check src tests
 
-      - name: Run isort
-        run: uv run isort --check src tests
+      - name: Run ruff format check
+        run: uv run ruff format --check src tests
 
-      - name: Run flake8
-        run: uv run flake8 src tests
-
-      - name: Run pycodestyle
-        run: uv run pycodestyle src tests
+      - name: Run mypy
+        run: uv run mypy src
 
   unit-tests:
     name: Unit tests (Python ${{ matrix.python-version }}, ${{ matrix.os }})
