@@ -114,6 +114,38 @@ class TestConfiguration:
         assert sherlock._configuration.backend == sherlock.backends.FILE
         assert sherlock._configuration.client == tmp_path
 
+    def test_switching_backend_invalidates_cached_client(self) -> None:
+        redis_client = redis.Redis(host="redis.example.com")
+        sherlock.configure(backend=sherlock.backends.REDIS, client=redis_client)
+        assert sherlock.Lock("a").client is redis_client
+
+        # Re-configuring the same backend preserves the explicit client
+        sherlock.configure(backend=sherlock.backends.REDIS, expire=30)
+        assert sherlock._configuration.client is redis_client
+
+        # Switching to another backend clears the old Redis client
+        sherlock.configure(backend=sherlock.backends.VALKEY)
+        lock = sherlock.Lock("b")
+        assert isinstance(lock.client, valkey.Valkey)
+        assert isinstance(lock._lock_proxy, sherlock.ValkeyLock)
+        assert lock.client is not redis_client
+
+    def test_switching_backend_and_client_together_order_independent(self) -> None:
+        redis_client = redis.Redis()
+        valkey_client = valkey.Valkey()
+        sherlock.configure(backend=sherlock.backends.REDIS, client=redis_client)
+
+        # client passed before backend in kwargs still validates against new backend
+        sherlock.configure(client=valkey_client, backend=sherlock.backends.VALKEY)
+        assert sherlock._configuration.backend == sherlock.backends.VALKEY
+        assert sherlock._configuration.client is valkey_client
+
+        # Mismatched backend + client rolls back without clobbering existing config
+        with pytest.raises(ValueError, match="Only a client of the redis library"):
+            sherlock.configure(backend=sherlock.backends.REDIS, client=valkey_client)
+        assert sherlock._configuration.backend == sherlock.backends.VALKEY
+        assert sherlock._configuration.client is valkey_client
+
     @pytest.mark.parametrize(
         "bad_expire", [0, -1, -0.5, float("nan"), float("inf"), float("-inf"), True]
     )
