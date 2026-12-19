@@ -52,8 +52,8 @@ docs = [
     "mkdocstrings[python]>=0.28",
 ]
 lint = [
-    "mypy>=1.14",
     "ruff>=0.9",
+    "ty>=1.0",
 ]
 test = [
     "pytest>=8.0",
@@ -85,14 +85,8 @@ select = [
     "PT",  # flake8-pytest-style
 ]
 
-[tool.mypy]
-python_version = "3.11"
-strict = true
-warn_unreachable = true
-
-[[tool.mypy.overrides]]
-module = ["kubernetes.*", "pylibmc.*"]
-ignore_missing_imports = true
+[tool.ty.environment]
+python-version = "3.11"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

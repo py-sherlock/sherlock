@@ -44,7 +44,7 @@ class TestConfiguration:
     def test_backend_raises_on_invalid_value(self) -> None:
         config = _Configuration()
         with pytest.raises(ValueError, match="Invalid backend"):
-            config.backend = 0  # type: ignore[assignment]
+            config.backend = 0  # ty: ignore[invalid-assignment]
 
     def test_client_returns_explicitly_set_client(self) -> None:
         config = _Configuration()
@@ -112,7 +112,7 @@ class TestBackends:
         with pytest.raises(ValueError, match=r"sub-class of sherlock\.lock\.BaseLock"):
             sherlock.backends.register(
                 "MyLock",
-                object,  # type: ignore[arg-type]
+                object,  # ty: ignore[invalid-argument-type]
                 "some_lib",
                 object,
             )
@@ -130,7 +130,7 @@ class TestBackends:
             default_kwargs={"somekey": "someval"},
         )
 
-        spec = sherlock.backends.MY_BACKEND  # type: ignore[attr-defined]
+        spec = sherlock.backends.MY_BACKEND  # ty: ignore[missing-attribute]
         assert spec["name"] == "MY_BACKEND"
         assert spec["lock_class"] is MyLock
         assert spec["library"] == "some_lib"
@@ -148,8 +148,8 @@ class TestBackends:
 
         sherlock.backends.register("A", LockA, "lib_a", object)
         sherlock.backends.register("B", LockB, "lib_b", object)
-        sherlock.backends.A["default_kwargs"]["x"] = 1  # type: ignore[attr-defined]
-        assert sherlock.backends.B["default_kwargs"] == {}  # type: ignore[attr-defined]
+        sherlock.backends.A["default_kwargs"]["x"] = 1  # ty: ignore[missing-attribute]
+        assert sherlock.backends.B["default_kwargs"] == {}  # ty: ignore[missing-attribute]
 
     def test_discovery_works_without_optional_extras(
         self, monkeypatch: pytest.MonkeyPatch
