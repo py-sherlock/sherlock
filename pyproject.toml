@@ -1,6 +1,6 @@
 [project]
 name = "sherlock"
-version = "0.5.0"
+version = "0.5.1"
 description = "Distributed inter-process locks with a choice of backend"
 authors = [{ name = "Vaidik Kapoor", email = "kapoor.vaidik@gmail.com" }]
 requires-python = ">=3.11"
