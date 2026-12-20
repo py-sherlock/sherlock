@@ -5,11 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.1] - 2026-12-20
 
 ### Fixed
 
-- Honour an explicit `namespace=None` (or `namespace=""`) passed to a lock constructor as opting out of the globally configured namespace, instead of inheriting it. This matches how `expire=None` already overrides the global configuration.
+- Honour an explicit `namespace=None` (or `namespace=""`) passed to a lock constructor as opting out of the globally configured namespace, instead of inheriting it. This matches how `expire=None` already overrides the global configuration ([#110](https://github.com/py-sherlock/sherlock/pull/110)).
 
 ## [0.5.0] - 2026-12-19
 
